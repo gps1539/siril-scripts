@@ -42,7 +42,7 @@ import re
 import shutil
 import shlex
 
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 	
 # PyQt6 for GUI
 try:
@@ -135,9 +135,9 @@ def bkg_extract(process_dir):
 
 def measure(workdir):
 	try:
-		siril.cmd(f"pyscript measure_snr.py --reject {args.measure_snr[0]}")
+		siril.cmd(f"pyscript GPS_Measure.py --reject {args.measure_snr[0]}")
 	except:
-		print("measure_snr.py script is not available, please add it via get scripts")
+		print("GPS_Measure.py script is not available, please add it via get scripts")
 		sys.exit(1)
 
 def platesolve(process_dir):
@@ -497,9 +497,6 @@ def main_logic(argv):
 		if args.clean:
 			clean()
 
-		if args.measure_snr:
-			measure(workdir)
-
 		if args.no_calibration:
 			light_nc(os.path.join(workdir, 'lights'), process_dir)
 
@@ -517,6 +514,8 @@ def main_logic(argv):
 				workdir = args.multi_session[w]
 				if args.satellite:
 					satellite_removal(workdir)
+				if args.measure_snr:
+					measure(workdir)
 				process_dir = os.path.join(workdir, 'process')
 				master_bias(os.path.join(workdir, 'biases'), process_dir)
 				master_flat(os.path.join(workdir, 'flats'), process_dir)
@@ -542,6 +541,8 @@ def main_logic(argv):
 		else:
 			if args.satellite:
 				satellite_removal(workdir)
+			if args.measure_snr:
+				measure(workdir)
 			master_bias(os.path.join(workdir, 'biases'), process_dir)
 			master_flat(os.path.join(workdir, 'flats'), process_dir)
 			master_dark(os.path.join(workdir, 'darks'), process_dir)
