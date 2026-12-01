@@ -22,7 +22,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
-VERSION = "0.0.9"
+VERSION = "0.1.0"
 
 try:
     import sirilpy as s
@@ -905,15 +905,19 @@ def analyze_directory(directory, workers=None, reject_pct=None, recursive=False,
             'quality': 0.0,
         })
 
-    # Composite quality score: normalize each metric to 0-1, average.
-    # Higher quality = better for stacking. FWHM inverted (lower is better).
+    # Composite quality score: normalize each metric to 0-1 and take a weighted
+    # average. Higher quality = better for stacking. FWHM inverted (lower is
+    # better). Roundness and FWHM carry more weight than SNR.
+    w_snr, w_round, w_fwhm = 1.0, 8.0, 4.0
+    w_total = w_snr + w_round + w_fwhm
     max_snr = max(snrs) if snrs else 0.0
     max_fwhm = max(fwhms) if fwhms else 0.0
     for row in rows:
         q_snr = row['snr'] / max_snr if max_snr > 0 else 0.0
         q_round = row['roundness']
         q_fwhm = (1.0 - row['fwhm'] / max_fwhm) if max_fwhm > 0 else 0.0
-        row['quality'] = float(np.clip((q_snr + q_round + q_fwhm) / 3.0, 0.0, 1.0))
+        row['quality'] = float(np.clip(
+            (w_snr * q_snr + w_round * q_round + w_fwhm * q_fwhm) / w_total, 0.0, 1.0))
 
     # Build format strings with dynamic file/type column widths (no truncation).
     fwidth = max(max_name_len, len("AVERAGE"))
