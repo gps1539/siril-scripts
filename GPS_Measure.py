@@ -22,7 +22,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 
 try:
     import sirilpy as s
@@ -864,6 +864,10 @@ def analyze_directory(directory, workers=None, reject_pct=None, recursive=False,
         for f in os.listdir(directory)
         if f.lower().endswith(fits_exts)
     )
+    # If any files begin with 'pp_light', measure only those
+    pp_light_files = [f for f in files if os.path.basename(f).startswith('pp_light')]
+    if pp_light_files:
+        files = pp_light_files
     if not files:
         print(f"Error: No FITS files found in {directory}", file=sys.stderr)
         return None
