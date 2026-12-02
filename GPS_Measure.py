@@ -29,6 +29,32 @@ try:
 except ImportError:
     s = None
 
+_siril_conn = None
+
+
+def _log(msg="", error=False):
+    """Emit a message to Siril's IPC log when connected, else stdout/stderr.
+
+    Routing output through ``siril.log()`` under ``pyscript`` avoids filling
+    Windows' 4 KB anonymous stdout pipe buffer when Siril waits for the
+    subprocess to exit before draining stdout.
+    """
+    if _siril_conn is not None:
+        try:
+            text = str(msg)
+            lines = text.splitlines() if text else [""]
+            for line in lines:
+                if len(line) > 900:
+                    for start in range(0, len(line), 900):
+                        _siril_conn.log(line[start:start + 900])
+                else:
+                    _siril_conn.log(line if line else " ")
+            return
+        except Exception:
+            pass
+    stream = sys.stderr if error else sys.stdout
+    print(msg, file=stream, flush=True)
+
 
 def format_val(val):
     """Formats numeric values cleanly whether large integers or normalized floats."""
@@ -474,13 +500,13 @@ def analyze_fits(filepath, workers=None, dtype=np.float32, quiet=False):
     """
     filepath = os.path.expanduser(filepath)
     if not os.path.exists(filepath):
-        print(f"Error: File not found: {filepath}", file=sys.stderr)
+        _log(f"Error: File not found: {filepath}", error=True)
         return None
 
     try:
         from astropy.io import fits
     except ImportError:
-        print("Error: astropy is required. Installing or running in appropriate venv.", file=sys.stderr)
+        _log("Error: astropy is required. Installing or running in appropriate venv.", error=True)
         return None
 
     if workers is None:
@@ -503,7 +529,7 @@ def analyze_fits(filepath, workers=None, dtype=np.float32, quiet=False):
                 break
 
         if data is None:
-            print(f"Error: No image data found in FITS extensions for {filepath}", file=sys.stderr)
+            _log(f"Error: No image data found in FITS extensions for {filepath}", error=True)
             return None
 
     keys_to_check = ['EXPTIME', 'EXPOSURE', 'GAIN', 'EGAIN', 'ISOSPEED', 'READNOIS', 'BAYERPAT', 'FILTER', 'OBJECT', 'INSTRUME', 'TELESCOP']
@@ -659,7 +685,7 @@ def analyze_fits(filepath, workers=None, dtype=np.float32, quiet=False):
         r['total_summary'] = summary_data
 
     if not quiet:
-        print("\n".join(out_lines))
+        _log("\n".join(out_lines))
 
     return results
 
@@ -679,7 +705,8 @@ def _open_with_viewer(path):
         ])
     for cmd in candidates:
         try:
-            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
             return True
         except Exception:
@@ -774,7 +801,7 @@ def _write_svg_summary(rows, output_path):
             fh.write("\n".join(svg))
         return output_path
     except Exception as e:
-        print(f"Warning: could not write SVG summary plot: {e}", file=sys.stderr)
+        _log(f"Warning: could not write SVG summary plot: {e}", error=True)
         return None
 
 
@@ -816,26 +843,26 @@ def plot_directory_summary(rows, output_path=None, show=True):
 
     saved = _write_svg_summary(rows, svg_path)
     if saved:
-        print(f"\nSummary plot written to: {saved}")
+        _log(f"\nSummary plot written to: {saved}")
 
     if show and saved:
         if not _open_with_viewer(saved):
-            print(f"Open the summary plot manually: {saved}", file=sys.stderr)
+            _log(f"Open the summary plot manually: {saved}", error=True)
 
     return saved
 
 
-def analyze_directory(directory, workers=None, reject_pct=None, recursive=False, summary_sink=None, plot=True):
+def analyze_directory(directory, workers=None, reject_pct=None, recursive=False, summary_sink=None, plot=True, quiet=False, prefix=None):
     """
     Analyzes every FITS file in ``directory`` (sorted) and prints a combined
-    summary table. Optionally flags the worst ``reject_pct`` of images by a
-    composite quality score (SNR, star count, roundness, FWHM) so you can
-    exclude them from a stack. Returns a list of (filepath, results) tuples,
-    or None on hard failure.
+    summary table. Optionally filters filenames by ``prefix`` and flags the
+    worst ``reject_pct`` of images by a composite quality score (SNR, star
+    count, roundness, FWHM) so you can exclude them from a stack. Returns a
+    list of (filepath, results) tuples, or None on hard failure.
     """
     directory = os.path.expanduser(directory)
     if not os.path.isdir(directory):
-        print(f"Error: Not a directory: {directory}", file=sys.stderr)
+        _log(f"Error: Not a directory: {directory}", error=True)
         return None
 
     fits_exts = ('.fits', '.fit', '.fts', '.fz')
@@ -843,45 +870,47 @@ def analyze_directory(directory, workers=None, reject_pct=None, recursive=False,
     if recursive:
         target_dirs = sorted(
             root for root, _, files in os.walk(directory)
-            if any(f.lower().endswith(fits_exts) for f in files)
+            if any(f.lower().endswith(fits_exts) and (not prefix or f.startswith(prefix)) for f in files)
         )
         sink = []
         all_results = []
         for d in target_dirs:
-            print(f"\n{'#' * 70}\nDirectory: {d}\n{'#' * 70}")
+            _log(f"\n{'#' * 70}\nDirectory: {d}\n{'#' * 70}")
             res = analyze_directory(d, workers=workers, reject_pct=reject_pct, recursive=False,
-                                    summary_sink=sink, plot=plot)
+                                    summary_sink=sink, plot=plot, quiet=quiet, prefix=prefix)
             if res:
                 all_results.extend(res)
         # Print all directory summaries at the end, named by directory
         for d, text in sink:
-            print(f"\n{'#' * 70}\nDirectory Summary: {d}\n{'#' * 70}")
-            print(text)
+            _log(f"\n{'#' * 70}\nDirectory Summary: {d}\n{'#' * 70}")
+            _log(text)
         return all_results if all_results else None
 
     files = sorted(
         os.path.join(directory, f)
         for f in os.listdir(directory)
-        if f.lower().endswith(fits_exts)
+        if f.lower().endswith(fits_exts) and (not prefix or f.startswith(prefix))
     )
-    # If any files begin with 'pp_light', measure only those
-    pp_light_files = [f for f in files if os.path.basename(f).startswith('pp_light')]
-    if pp_light_files:
-        files = pp_light_files
     if not files:
-        print(f"Error: No FITS files found in {directory}", file=sys.stderr)
+        msg = f"Error: No FITS files found in {directory}"
+        if prefix:
+            msg += f" matching prefix '{prefix}'"
+        _log(msg, error=True)
         return None
 
-    print(f"Found {len(files)} FITS file(s) in {directory}")
+    _log(f"Found {len(files)} FITS file(s) in {directory}")
     all_results = []
     for fpath in files:
-        print(f"\n{'='*70}\nProcessing: {fpath}\n{'='*70}")
-        res = analyze_fits(fpath, workers=workers, quiet=False)
+        if quiet:
+            _log(f"Processing: {os.path.basename(fpath)}")
+        else:
+            _log(f"\n{'='*70}\nProcessing: {fpath}\n{'='*70}")
+        res = analyze_fits(fpath, workers=workers, quiet=quiet)
         if res is not None:
             all_results.append((fpath, res))
 
     if not all_results:
-        print("No FITS files could be analyzed.")
+        _log("No FITS files could be analyzed.")
         return None
 
     # Combined summary table
@@ -976,7 +1005,7 @@ def analyze_directory(directory, workers=None, reject_pct=None, recursive=False,
     if summary_sink is not None:
         summary_sink.append((directory, table_text))
     else:
-        print(table_text)
+        _log(table_text)
 
     return all_results
 
@@ -1026,12 +1055,14 @@ def _detect_siril_target(s, siril=None):
 
 
 def main():
-    global s
+    global s, _siril_conn
     target = None
     workers = os.cpu_count() or 4
     reject_pct = None
     recursive = False
     plot = True
+    quiet = False
+    prefix = None
 
     # Retry sirilpy import in case the environment sets it up after module load
     if s is None:
@@ -1041,6 +1072,9 @@ def main():
         except ImportError:
             pass
 
+    usage = (f"Usage: {os.path.basename(sys.argv[0])} <fits_file_or_dir> "
+             "[workers] [--reject X%] [-r|--recursive] [-j N] [--no-plot] [-q|--quiet] [--prefix STR]")
+
     # Parse options from sys.argv regardless of sirilpy availability.
     # When sirilpy is available, --reject/--recursive/--workers still work
     # but a target is not required (Siril provides it).
@@ -1048,7 +1082,7 @@ def main():
     while i < len(sys.argv):
         arg = sys.argv[i]
         if arg in ('-h', '--help'):
-            print(f"Usage: {os.path.basename(sys.argv[0])} <fits_file_or_dir> [workers] [--reject X%] [-r|--recursive] [-j N] [--no-plot]")
+            print(usage)
             sys.exit(0)
         elif arg in ('-j', '--workers', '--threads') and i + 1 < len(sys.argv):
             try:
@@ -1064,6 +1098,15 @@ def main():
             i += 1
         elif arg in ('--no-plot',):
             plot = False
+            i += 1
+        elif arg in ('-q', '--quiet'):
+            quiet = True
+            i += 1
+        elif arg in ('--prefix',) and i + 1 < len(sys.argv):
+            prefix = sys.argv[i + 1]
+            i += 2
+        elif arg.startswith('--prefix='):
+            prefix = arg.split('=', 1)[1]
             i += 1
         elif arg in ('--reject',) and i + 1 < len(sys.argv):
             raw = sys.argv[i + 1]
@@ -1092,40 +1135,63 @@ def main():
             target = arg
             i += 1
 
+    siril = None
     if s is not None:
-        # sirilpy available: use Siril, do not require a target argument
-        if target is None:
+        # Connect to Siril when no target is supplied, or when stdout is piped
+        # (e.g. via `pyscript`), so output goes through siril.log() instead of
+        # overflowing Windows' 4 KB stdout pipe buffer.
+        if target is None or not sys.stdout.isatty():
             try:
                 siril = s.SirilInterface()
                 siril.connect()
-                target = _detect_siril_target(s, siril)
+                _siril_conn = siril
             except Exception as e:
-                print(f"Error: could not connect to Siril: {e}", file=sys.stderr)
+                siril = None
+                _siril_conn = None
+                if target is None:
+                    print(f"Error: could not connect to Siril: {e}", file=sys.stderr)
+                    sys.exit(1)
+
+    try:
+        if s is not None:
+            if target is None:
+                target = _detect_siril_target(s, siril)
+            if target is None:
+                _log("Error: No FITS file or directory specified", error=True)
                 sys.exit(1)
-        if target is None:
-            print("Error: No FITS file or directory specified", file=sys.stderr)
+        else:
+            # No sirilpy: a target is required
+            if target is None:
+                print(usage)
+                sys.exit(1)
+
+        t_start = time.perf_counter()
+
+        if os.path.isdir(target):
+            all_results = analyze_directory(
+                target, workers=workers, reject_pct=reject_pct,
+                recursive=recursive, plot=plot, quiet=quiet, prefix=prefix
+            )
+            ok = all_results is not None and len(all_results) > 0
+        else:
+            res = analyze_fits(target, workers=workers, quiet=quiet)
+            ok = res is not None
+
+        t_total = time.perf_counter() - t_start
+
+        if not ok:
             sys.exit(1)
-    else:
-        # No sirilpy: a target is required
-        if target is None:
-            print(f"Usage: {os.path.basename(sys.argv[0])} <fits_file_or_dir> [workers] [--reject X%] [-r|--recursive] [-j N] [--no-plot]")
-            sys.exit(1)
 
-    t_start = time.perf_counter()
-
-    if os.path.isdir(target):
-        all_results = analyze_directory(target, workers=workers, reject_pct=reject_pct, recursive=recursive, plot=plot)
-        ok = all_results is not None and len(all_results) > 0
-    else:
-        res = analyze_fits(target, workers=workers)
-        ok = res is not None
-
-    t_total = time.perf_counter() - t_start
-
-    if not ok:
-        sys.exit(1)
-
-    print(f"\n[Completed in {t_total:.2f}s using {workers} CPU cores]")
+        _log(f"\n[Completed in {t_total:.2f}s using {workers} CPU cores]")
+    finally:
+        if siril is not None:
+            _siril_conn = None
+            disconnect = getattr(siril, "disconnect", None)
+            if disconnect:
+                try:
+                    disconnect()
+                except Exception:
+                    pass
 
 
 if __name__ == '__main__':
