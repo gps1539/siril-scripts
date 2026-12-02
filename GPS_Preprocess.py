@@ -142,7 +142,7 @@ def bkg_extract(process_dir):
 
 def measure(target_dir):
 	try:
-		siril.cmd(f"pyscript GPS_Measure.py {target_dir} --reject {args.measure_snr[0]} --no-plot")
+		siril.cmd(f"pyscript GPS_Measure.py {target_dir} --prefix pp_light --reject {args.measure_snr[0]} --no-plot")
 	except:
 		print("GPS_Measure.py script is not available, please add it via get scripts")
 		sys.exit(1)
@@ -315,7 +315,7 @@ def run_gui():
 
 			self.drizzle = QCheckBox("Drizzle (scale), enable for OSC")
 			self.drizzle_input = QLineEdit("1")
-			self.drizzle_input.setToolTip("File size inceases by square of value")
+			self.drizzle_input.setToolTip("Scale from 0.1 to 3, file size inceases by square of value")
 			self.drizzle_input.setEnabled(False)
 			self.drizzle.toggled.connect(self.drizzle_input.setEnabled)
 			drizzle_layout = QHBoxLayout()
