@@ -41,24 +41,31 @@ import argparse
 import re
 import shutil
 import shlex
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 VERSION = "0.2.4"
 	
 # PyQt6 for GUI
 try:
 	from PyQt6.QtWidgets import (
-		QApplication, QDialog, QLabel, QLineEdit, QPushButton, QCheckBox, QToolTip, QGroupBox,
+		QApplication, QDialog, QLineEdit, QPushButton, QCheckBox, QGroupBox,
 		QVBoxLayout, QHBoxLayout, QFormLayout, QDialogButtonBox, QMessageBox, QTextEdit, QFileDialog
 	)
 except ImportError:
 	# Silently fail if PyQt6 is not installed, as it's optional for CLI mode.
 	pass
 
-def clean():
+def clean(workdir):
+	os.chdir(workdir)
 	if os.path.isdir('process'):
 		shutil.rmtree('process')
 	if os.path.isdir('cache'):
 		shutil.rmtree('cache')
+	if os.path.isdir('lights_preremoval'):
+		shutil.rmtree('lights_preremoval')
+	if os.path.isdir('process_rejected'):
+		shutil.rmtree('process_rejected')			
 		
 def create_execute_config(config_file_path, ):
 	utility = config_file_path.split('_')[1].split('.')[0]
@@ -133,12 +140,41 @@ def bkg_extract(process_dir):
 		siril.cmd(f"cd {process_dir}")
 		siril.cmd(f"seqsubsky pp_light 1 -samples=10")
 
-def measure(workdir):
+def measure(target_dir):
 	try:
-		siril.cmd(f"pyscript GPS_Measure.py --reject {args.measure_snr[0]}")
+		siril.cmd(f"pyscript GPS_Measure.py {target_dir} --reject {args.measure_snr[0]} --no-plot")
 	except:
 		print("GPS_Measure.py script is not available, please add it via get scripts")
 		sys.exit(1)
+
+def build_light_seq(process_dir):
+	# Keep only the surviving pp_light* frames, rename them contiguously
+	# (pp_light_00001.<ext> ...) and (re)create pp_light_.seq so that the
+	# subsequent register/stack use exactly those frames.
+	images = sorted(
+		f for f in os.listdir(process_dir)
+		if f.startswith('pp_light') and f.lower().endswith(('.fits', '.fit', '.fts', '.fz'))
+	)
+	if not images:
+		print("No pp_light images left after rejection; cannot build sequence")
+		sys.exit(1)
+	# Two-pass rename avoids clobbering when a target name already exists.
+	staged = []
+	for i, f in enumerate(images, 1):
+		dot = f.find('.', len('pp_light_'))
+		ext = f[dot:] if dot != -1 else ''
+		tmp_name = f"__pp_tmp_{i:05}{ext}"
+		os.rename(os.path.join(process_dir, f), os.path.join(process_dir, tmp_name))
+		staged.append((tmp_name, f"pp_light_{i:05}{ext}"))
+	for tmp_name, final_name in staged:
+		os.rename(os.path.join(process_dir, tmp_name), os.path.join(process_dir, final_name))
+	siril.cmd(f"cd {process_dir}")
+	# Prefer the official API (Siril >= 1.4); otherwise register builds the .seq
+	# from the contiguous files.
+	if hasattr(siril, 'create_new_seq'):
+		siril.create_new_seq('pp_light_')
+		if not os.path.exists(os.path.join(process_dir, 'pp_light_.seq')):
+			siril.create_new_seq('pp_light')
 
 def platesolve(process_dir):
 	if args.bkg:
@@ -149,7 +185,7 @@ def platesolve(process_dir):
 		if os.path.exists(os.path.join(workdir, 'process/r_pp_light_.seq')):
 			print('sequence platesolved, skipping')
 			return
-	siril.cmd("cd " + process_dir)
+	siril.cmd(f"cd {process_dir}")
 	if args.platesolve == True :
 		siril.cmd("load pp_light_00001")
 		focal = (f"-focal={int(siril.get_image_fits_header(return_as='dict')['FOCALLEN'])}")
@@ -183,35 +219,61 @@ def satellite_removal(workdir):
 			print(f"Executable not configured. Please create file 'sirilcc_saspro.conf' in your siril config directory {config_dir} with a line containing the path to setiastrosuitepro.")
 			sys.exit(1)
 
-	os.chdir(workdir)		
+	os.chdir(workdir)
 	os.rename('lights', 'lights_preremoval')
 	os.mkdir('lights')
-	os.chdir('lights_preremoval')
-	for image in os.listdir():
-		if image.endswith(('.fits', '.fit', '.fts', '.fz')):
+	lights_preremoval = os.path.join(workdir, 'lights_preremoval')
+	lights_out = os.path.join(workdir, 'lights')
+	# Loop-invariant setup: compile the progress regex and prepare the child
+	# environment once instead of per image.
+	percent_re = re.compile(r"(\d+\.?\d*)%")
+	my_env = os.environ.copy()
+	my_env.pop("PYTHONPATH", None)
+	images = [f for f in sorted(os.listdir(lights_preremoval))
+	          if f.endswith(('.fits', '.fit', '.fts', '.fz'))]
+	total = len(images)
+	if total == 0:
+		return
+	# Run a bounded pool of satellite-removal workers concurrently. sirilpy calls
+	# are serialised with a lock (the socket/pipe is not thread-safe); the heavy
+	# subprocess work runs in parallel. Progress is aggregated across workers.
+	progress_lock = threading.Lock()
+	done = 0
+
+	def process_image(image):
+		nonlocal done
+		with progress_lock:
 			siril.log(f"Running satellite trail removal on {image}")
-			newimage = (f"{os.path.splitext(image)[0]}.fit")
-			cmd = [python_path, executable_path, "cc", "satellite", "--gpu", "--mode", "full", "--clip-trail", "-i", f"{image}", "-o", f"{workdir}/lights/{newimage}"]
-			
-			my_env = os.environ.copy()
-			my_env.pop("PYTHONPATH", None)
-			process = subprocess.Popen(cmd, shell=False, env=my_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8')
-			percent_re = re.compile(r"(\d+\.?\d*)" + "%")
-			if process.stdout:
-				for line in iter(process.stdout.readline, ''):
-					line = line.strip()
-					if not line:
-						continue
-					m = percent_re.search(line)
-					if m:
-						try:
-							pct = float(m.group(1))
-							siril.update_progress(f"Satellite trail removal", pct / 100.0)
-						except ValueError:
+		newimage = (f"{os.path.splitext(image)[0]}.fit")
+		cmd = [python_path, executable_path, "cc", "satellite", "--gpu", "--mode", "full",
+		       "--clip-trail", "-i", os.path.join(lights_preremoval, image),
+		       "-o", os.path.join(lights_out, newimage)]
+		process = subprocess.Popen(cmd, shell=False, env=my_env, stdout=subprocess.PIPE,
+		                           stderr=subprocess.STDOUT, text=True, encoding='utf-8')
+		if process.stdout:
+			for line in iter(process.stdout.readline, ''):
+				line = line.strip()
+				if not line:
+					continue
+				m = percent_re.search(line)
+				if m:
+					try:
+						pct = float(m.group(1))
+						with progress_lock:
+							siril.update_progress("Satellite trail removal", (done + pct / 100.0) / total)
+					except ValueError:
+						with progress_lock:
 							siril.log(line)
-					else:
-							siril.log(line)
-			process.wait()
+				else:
+					with progress_lock:
+						siril.log(line)
+		process.wait()
+		with progress_lock:
+			done += 1
+			siril.update_progress("Satellite trail removal", done / total)
+
+	with ThreadPoolExecutor(max_workers=3) as pool:
+		list(pool.map(process_image, images))
 
 def stack(process_dir):
 	siril.cmd("set32bits")
@@ -494,13 +556,7 @@ def main_logic(argv):
 		siril.cmd("setcompress 1 -type=gzip2 0")
 		siril.cmd("setext", "fit")
 
-		if args.clean:
-			clean()
-
-		if args.no_calibration:
-			light_nc(os.path.join(workdir, 'lights'), process_dir)
-
-		elif args.multi_session:
+		if args.multi_session:
 			w = 0
 			n = len (args.multi_session)
 			while n > w:
@@ -512,11 +568,13 @@ def main_logic(argv):
 			w = 0
 			while n > w:
 				workdir = args.multi_session[w]
+				if args.clean:
+					clean(workdir)
 				if args.satellite:
 					satellite_removal(workdir)
-				if args.measure_snr:
-					measure(workdir)
 				process_dir = os.path.join(workdir, 'process')
+				if args.no_calibration:
+					print('-nc is ignored in multi-session')
 				master_bias(os.path.join(workdir, 'biases'), process_dir)
 				master_flat(os.path.join(workdir, 'flats'), process_dir)
 				master_dark(os.path.join(workdir, 'darks'), process_dir)
@@ -524,13 +582,13 @@ def main_logic(argv):
 				if w > 0:
 					# find highest pp_light in 1st working directory/process
 					for pp in os.listdir(os.path.join(args.multi_session[0], 'process')):
-						if pp.startswith('pp_light_') and pp.endswith('.fit'):
+						if pp.startswith('pp_light_') and pp.endswith('.fit.fz'):
 							next = int(pp.split('_')[-1].split('.')[0])
 					next += 1
-					print(f"pp_light_{next}.fit")
+					print(f"pp_light_{next}.fit.fz")
 					for pp in os.listdir(process_dir):
-						if pp.startswith('pp_light_') and pp.endswith('.fit'):
-							new = f"pp_light_{next:05}.fit"
+						if pp.startswith('pp_light_') and pp.endswith('.fit.fz'):
+							new = f"pp_light_{next:05}.fit.fz"
 							oldpath = os.path.join(args.multi_session[w], 'process', pp)
 							newpath = os.path.join(args.multi_session[0], 'process', new)
 							os.rename(oldpath, newpath)
@@ -538,15 +596,33 @@ def main_logic(argv):
 				w +=1
 			workdir = args.multi_session[0]
 			process_dir = os.path.join(workdir, 'process')
+			if args.measure_snr:
+				seq_path = os.path.join(process_dir, 'pp_light_.seq')
+				if os.path.exists(seq_path):
+					os.remove(seq_path)
+				measure(process_dir)
+				build_light_seq(process_dir)
+			else:
+				os.remove (os.path.join(workdir, 'process/pp_light_.seq'))
+				light(os.path.join(workdir, 'lights'), process_dir)
 		else:
+			if args.clean:
+				clean(workdir)
 			if args.satellite:
 				satellite_removal(workdir)
+			if args.no_calibration:
+				light_nc(os.path.join(workdir, 'lights'), process_dir)
+			else:
+				master_bias(os.path.join(workdir, 'biases'), process_dir)
+				master_flat(os.path.join(workdir, 'flats'), process_dir)
+				master_dark(os.path.join(workdir, 'darks'), process_dir)
+				light(os.path.join(workdir, 'lights'), process_dir)
 			if args.measure_snr:
-				measure(workdir)
-			master_bias(os.path.join(workdir, 'biases'), process_dir)
-			master_flat(os.path.join(workdir, 'flats'), process_dir)
-			master_dark(os.path.join(workdir, 'darks'), process_dir)
-			light(os.path.join(workdir, 'lights'), process_dir)
+				seq_path = os.path.join(process_dir, 'pp_light_.seq')
+				if os.path.exists(seq_path):
+					os.remove(seq_path)
+				measure(process_dir)
+				build_light_seq(process_dir)
 
 		if args.bkg:
 			bkg_extract(process_dir)
