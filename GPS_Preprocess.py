@@ -44,7 +44,7 @@ import shlex
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "0.2.4"
+VERSION = "0.2.5"
 	
 # PyQt6 for GUI
 try:
@@ -191,7 +191,14 @@ def platesolve(process_dir):
 		focal = (f"-focal={int(siril.get_image_fits_header(return_as='dict')['FOCALLEN'])}")
 	else:
 		focal = (f"-focal={args.platesolve}")		
-	siril.cmd(f"seqplatesolve {light_seq} -nocache -catalog=nomad -force -disto=ps_distortion {focal}")
+	for attempt in range(3):
+		try:
+			siril.cmd(f"seqplatesolve {light_seq} -nocache -catalog=nomad -force -disto=ps_distortion {focal}")
+			break
+		except Exception as e:
+			print(f"platesolving attempt {attempt+1} failed: {e}")
+			if attempt == 2:
+				raise
 
 def register(process_dir):
 	siril.cmd(f"cd {process_dir}")
