@@ -27,9 +27,13 @@ SPDX-License-Identifier: GPL-3.0-or-later
 0.1.7   Added tooltips
 0.1.8   Adds satellite removal using setiastropro AI4
 0.1.9	Add GUI to create excutable config file 
-0.2.0	Add clean option to delete process and cache directories proir to preprocessing.
+0.2.0	include measure_snr into the workflowAdd clean option to delete process and cache directories proir to preprocessing.
 0.2.1	Use Gaussian model for drizzle and read focal length from fits header
 0.2.2	Performance improvement, 16 bit and gzip2 compression until stacking, then 32 bit & no compression
+0.2.3	Include GPS_Measure into the workflow.Multi-core Astronomical SNR, FWHM and roundness measureing tool for FITS files
+0.2.4	Run measure after satalite removal
+0.2.5	Try seqplatesolve 3 times
+0.2.6	Compress after satellite removal
  
 """
 
@@ -44,7 +48,7 @@ import shlex
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "0.2.5"
+VERSION = "0.2.6"
 	
 # PyQt6 for GUI
 try:
@@ -229,8 +233,9 @@ def satellite_removal(workdir):
 	os.chdir(workdir)
 	os.rename('lights', 'lights_preremoval')
 	os.mkdir('lights')
+	os.mkdir('lights_sat')
 	lights_preremoval = os.path.join(workdir, 'lights_preremoval')
-	lights_out = os.path.join(workdir, 'lights')
+	lights_out = os.path.join(workdir, 'lights_sat')
 	# Loop-invariant setup: compile the progress regex and prepare the child
 	# environment once instead of per image.
 	percent_re = re.compile(r"(\d+\.?\d*)%")
@@ -241,9 +246,7 @@ def satellite_removal(workdir):
 	total = len(images)
 	if total == 0:
 		return
-	# Run a bounded pool of satellite-removal workers concurrently. sirilpy calls
-	# are serialised with a lock (the socket/pipe is not thread-safe); the heavy
-	# subprocess work runs in parallel. Progress is aggregated across workers.
+
 	progress_lock = threading.Lock()
 	done = 0
 
@@ -281,6 +284,18 @@ def satellite_removal(workdir):
 
 	with ThreadPoolExecutor(max_workers=3) as pool:
 		list(pool.map(process_image, images))
+
+	# Compress images using Siril
+	lights_sat = os.path.join(workdir, 'lights_sat')
+	lights = os.path.join(workdir, 'lights')
+	for f in sorted(os.listdir(lights_sat)):
+		if f.endswith('.fit'):
+			fz_name = f[:-4] + '.fz'
+			siril.cmd(f"cd {lights_sat}")
+			siril.cmd(f"load {f}")
+			siril.cmd(f"cd {lights}")
+			siril.cmd(f"save {fz_name}")
+	shutil.rmtree(lights_sat)
 
 def stack(process_dir):
 	siril.cmd("set32bits")
@@ -560,7 +575,7 @@ def main_logic(argv):
 		siril.cmd("cd", workdir)
 		process_dir = os.path.join(workdir, 'process')
 		siril.cmd("set16bits")
-		siril.cmd("setcompress 1 -type=gzip2 0")
+		siril.cmd("setcompress 1 -type=rice")
 		siril.cmd("setext", "fit")
 
 		if args.multi_session:
