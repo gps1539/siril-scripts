@@ -22,7 +22,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 
 try:
     import sirilpy as s
@@ -168,6 +168,50 @@ def compute_bg_and_sigma_clip(img):
     }
 
 
+def compute_pi_image_scale(sample, median_val, tolerances=(20.0, 15.0, 10.0)):
+    """PixInsight-style global image scale for the SNR estimator (ImageWeighting §2.7).
+
+    PixInsight defines SNR as a ratio of powers, ``(sigma_img / sigma_n)**2``,
+    where ``sigma_img`` is the standard deviation of the image and ``sigma_n``
+    is the noise estimate. It evaluates ``sigma_img`` in three successive
+    iterations with decreasing rejection tolerances based on the previous
+    estimates, separately (bilaterally) for pixels below and above the median.
+    PixInsight does not publish its tolerance sequence, so the deliberately
+    generous ``(20, 15, 10)`` x side-RMS sequence used here is ours: it rejects
+    gross outliers (hot pixels, cosmic rays, extreme trail pixels) without
+    the cascade collapse to the pure-noise level that conventional 3-5 sigma
+    iterative clipping produces on sparse star fields. Each side's scale is
+    the RMS deviation from the median; the combined scale is the
+    count-weighted RMS over both kept sides.
+    """
+    sample = np.asarray(sample, dtype=np.float64).ravel()
+    if sample.size == 0:
+        return 0.0
+    low = sample[sample <= median_val]
+    high = sample[sample > median_val]
+    if len(low) < 2 or len(high) < 2:
+        return float(np.std(sample))
+
+    sigma_low = float(np.sqrt(np.mean((low - median_val) ** 2)))
+    sigma_high = float(np.sqrt(np.mean((high - median_val) ** 2)))
+    kept_low, kept_high = low, high
+    for k in tolerances:
+        if sigma_low <= 0 or sigma_high <= 0:
+            break
+        kept_low = low[low >= median_val - k * sigma_low]
+        kept_high = high[high <= median_val + k * sigma_high]
+        if len(kept_low) < 2 or len(kept_high) < 2:
+            break
+        sigma_low = float(np.sqrt(np.mean((kept_low - median_val) ** 2)))
+        sigma_high = float(np.sqrt(np.mean((kept_high - median_val) ** 2)))
+
+    n_kept = len(kept_low) + len(kept_high)
+    if n_kept == 0:
+        return 0.0
+    return float(np.sqrt(
+        (len(kept_low) * sigma_low ** 2 + len(kept_high) * sigma_high ** 2) / n_kept))
+
+
 def find_star_peaks(img, bg_median, sigma_mad, sigma_thresh=10.0, max_stars=500,
                     min_separation=9, edge_margin=20, min_sharpness=0.3):
     """Detect genuine star peaks with hot-pixel and nebulosity rejection.
@@ -194,19 +238,35 @@ def find_star_peaks(img, bg_median, sigma_mad, sigma_thresh=10.0, max_stars=500,
     y_s = slice(edge_margin, h - edge_margin)
     x_s = slice(edge_margin, w - edge_margin)
 
-    # 4 orthogonal neighbours
-    peak_mask &= (p >= img[edge_margin - 1:h - edge_margin - 1, x_s])
-    peak_mask &= (p >= img[edge_margin + 1:h - edge_margin + 1, x_s])
-    peak_mask &= (p >= img[y_s, edge_margin - 1:w - edge_margin - 1])
-    peak_mask &= (p >= img[y_s, edge_margin + 1:w - edge_margin + 1])
-
-    # 4 diagonal neighbours
-    peak_mask &= (p >= img[edge_margin - 1:h - edge_margin - 1, edge_margin - 1:w - edge_margin - 1])
-    peak_mask &= (p >= img[edge_margin - 1:h - edge_margin - 1, edge_margin + 1:w - edge_margin + 1])
-    peak_mask &= (p >= img[edge_margin + 1:h - edge_margin + 1, edge_margin - 1:w - edge_margin - 1])
-    peak_mask &= (p >= img[edge_margin + 1:h - edge_margin + 1, edge_margin + 1:w - edge_margin + 1])
-
     local_ys, local_xs = np.nonzero(peak_mask)
+    if len(local_ys) <= 500_000:
+        cand_vals = p[local_ys, local_xs]
+        ys_img = local_ys + edge_margin
+        xs_img = local_xs + edge_margin
+        is_peak = np.ones(len(local_ys), dtype=bool)
+        for dy in (-1, 0, 1):
+            for dx in (-1, 0, 1):
+                if dy == 0 and dx == 0:
+                    continue
+                is_peak &= cand_vals >= img[ys_img + dy, xs_img + dx]
+        local_ys = local_ys[is_peak]
+        local_xs = local_xs[is_peak]
+    else:
+        neighbour_views = [
+            img[edge_margin - 1:h - edge_margin - 1, x_s],
+            img[edge_margin + 1:h - edge_margin + 1, x_s],
+            img[y_s, edge_margin - 1:w - edge_margin - 1],
+            img[y_s, edge_margin + 1:w - edge_margin + 1],
+            img[edge_margin - 1:h - edge_margin - 1, edge_margin - 1:w - edge_margin - 1],
+            img[edge_margin - 1:h - edge_margin - 1, edge_margin + 1:w - edge_margin + 1],
+            img[edge_margin + 1:h - edge_margin + 1, edge_margin - 1:w - edge_margin - 1],
+            img[edge_margin + 1:h - edge_margin + 1, edge_margin + 1:w - edge_margin + 1],
+        ]
+        tmp_mask = np.empty_like(peak_mask)
+        for view in neighbour_views:
+            np.greater_equal(p, view, out=tmp_mask)
+            peak_mask &= tmp_mask
+        local_ys, local_xs = np.nonzero(peak_mask)
     if len(local_ys) == 0:
         return []
 
@@ -309,7 +369,8 @@ def measure_star_roundness(img, star_coords, win_radius=8):
     -------
     list of dict
         One dict per star with keys: ``y``, ``x``, ``roundness``, ``fwhm_major``,
-        ``fwhm_minor``, ``angle_deg``.
+        ``fwhm_minor``, ``angle_deg``, ``centroid_y``, ``centroid_x`` (subpixel
+        intensity-weighted centroid in image coordinates).
     """
     if not star_coords:
         return []
@@ -342,11 +403,15 @@ def measure_star_roundness(img, star_coords, win_radius=8):
             if total == 0:
                 results.append({'y': cy, 'x': cx, 'roundness': 0.0,
                                 'fwhm_major': 0.0, 'fwhm_minor': 0.0,
-                                'angle_deg': 0.0})
+                                'angle_deg': 0.0,
+                                'centroid_y': float(cy), 'centroid_x': float(cx)})
+                continue
 
             Y, X = np.indices(stamp.shape, dtype=np.float64)
             y_c = (Y * stamp).sum() / total
             x_c = (X * stamp).sum() / total
+            centroid_y = max(y0, 0) + y_c
+            centroid_x = max(x0, 0) + x_c
             Yc = Y - y_c
             Xc = X - x_c
         else:
@@ -357,10 +422,13 @@ def measure_star_roundness(img, star_coords, win_radius=8):
             if total == 0:
                 results.append({'y': cy, 'x': cx, 'roundness': 0.0,
                                 'fwhm_major': 0.0, 'fwhm_minor': 0.0,
-                                'angle_deg': 0.0})
+                                'angle_deg': 0.0,
+                                'centroid_y': float(cy), 'centroid_x': float(cx)})
                 continue
             y_c = (Y_grid * stamp).sum() / total
             x_c = (X_grid * stamp).sum() / total
+            centroid_y = y0 + y_c
+            centroid_x = x0 + x_c
             Yc = Y_grid - y_c
             Xc = X_grid - x_c
 
@@ -388,7 +456,87 @@ def measure_star_roundness(img, star_coords, win_radius=8):
                         'roundness': float(np.clip(roundness, 0.0, 1.0)),
                         'fwhm_major': float(fwhm_major),
                         'fwhm_minor': float(fwhm_minor),
-                        'angle_deg': float(angle)})
+                        'angle_deg': float(angle),
+                        'centroid_y': float(centroid_y),
+                        'centroid_x': float(centroid_x)})
+    return results
+
+
+def measure_star_fluxes(img, star_details, noise_sigma=None, global_bg=0.0, growth=1.0):
+    """Measure aperture fluxes for detected stars (PixInsight ImageWeighting §2.2).
+
+    Hybrid PSF/aperture photometry in PI style, using the Gaussian second
+    moments from :func:`measure_star_roundness` in place of PI's fitted PSF:
+    for each star an elliptical aperture is placed at the FWTM (full width at
+    tenth maximum) level, i.e. semi-axes ``a = growth * 0.911 * fwhm_major``
+    and ``b = growth * 0.911 * fwhm_minor`` (FWTM = 1.822 * FWHM for a
+    Gaussian), rotated by ``angle_deg`` about the subpixel centroid. The
+    flux is ``sum(aperture pixels - local_bg)`` (unclipped, so noise stays
+    zero-mean) and the mean flux is ``flux / (pi * a * b)`` using the
+    analytic elliptical area, as PI does. The local background is the median
+    of an elliptical annulus at 1.5-2.5 aperture radii, falling back to
+    ``global_bg`` when too few annulus pixels are available.
+
+    Returns a new list of dicts copying each input dict and adding
+    ``flux``, ``mean_flux``, ``aperture_area``, ``local_bg`` and
+    ``flux_snr`` (``flux / (noise_sigma * sqrt(aperture pixels))`` when a
+    noise estimate is supplied, else 0.0).
+    """
+    if not star_details:
+        return []
+
+    h, w = img.shape
+    valid_major = [s['fwhm_major'] for s in star_details if s.get('fwhm_major', 0) > 0]
+    valid_minor = [s['fwhm_minor'] for s in star_details if s.get('fwhm_minor', 0) > 0]
+    fallback_major = float(np.median(valid_major)) if valid_major else 3.0
+    fallback_minor = float(np.median(valid_minor)) if valid_minor else fallback_major
+
+    results = []
+    for star in star_details:
+        cy = float(star.get('centroid_y', star['y']))
+        cx = float(star.get('centroid_x', star['x']))
+        fwhm_major = float(star.get('fwhm_major', 0)) or fallback_major
+        fwhm_minor = float(star.get('fwhm_minor', 0)) or fallback_minor
+        a = growth * 0.911 * fwhm_major
+        b = growth * 0.911 * fwhm_minor
+        area = float(np.pi * a * b)
+        theta = np.radians(float(star.get('angle_deg', 0.0)))
+        cos_t, sin_t = np.cos(theta), np.sin(theta)
+
+        half = int(min(64, np.ceil(2.5 * max(a, b)) + 2))
+        iy, ix = int(round(cy)), int(round(cx))
+        y0, y1 = max(iy - half, 0), min(iy + half + 1, h)
+        x0, x1 = max(ix - half, 0), min(ix + half + 1, w)
+        stamp = img[y0:y1, x0:x1]
+        dy = (np.arange(y0, y1, dtype=np.float64) - cy)[:, None]
+        dx = (np.arange(x0, x1, dtype=np.float64) - cx)[None, :]
+        if a > 0 and b > 0:
+            u = dx * cos_t + dy * sin_t
+            v = dy * cos_t - dx * sin_t
+            rho2 = u * u
+            rho2 *= 1.0 / (a * a)
+            rho2 += (v * v) * (1.0 / (b * b))
+        else:
+            rho2 = np.full(stamp.shape, np.inf, dtype=np.float64)
+
+        annulus = stamp[(rho2 >= 2.25) & (rho2 <= 6.25)].astype(np.float64, copy=False)
+        local_bg = float(_fast_median_1d(annulus)) if annulus.size >= 10 else float(global_bg)
+
+        aperture = rho2 <= 1.0
+        n_ap = int(np.count_nonzero(aperture))
+        flux = float(np.sum(stamp[aperture], dtype=np.float64) - local_bg * n_ap) if n_ap else 0.0
+        mean_flux = flux / area if area > 0 else 0.0
+        flux_snr = flux / (noise_sigma * np.sqrt(n_ap)) if noise_sigma and noise_sigma > 0 and n_ap else 0.0
+
+        measured = dict(star)
+        measured.update({
+            'flux': flux,
+            'mean_flux': float(mean_flux),
+            'aperture_area': area,
+            'local_bg': local_bg,
+            'flux_snr': float(flux_snr),
+        })
+        results.append(measured)
     return results
 
 
@@ -405,6 +553,7 @@ def analyze_channel(ch_name, img, header_info=None, workers=4, star_peaks=None):
     hf_noise = 0.5 * (nh + nv)
 
     bg_median = bg_res['bg_median']
+    median_val = bg_res['median_val']
     sigma_mad = bg_res['sigma_mad']
     min_val = bg_res['min_val']
     max_val = bg_res['max_val']
@@ -424,10 +573,11 @@ def analyze_channel(ch_name, img, header_info=None, workers=4, star_peaks=None):
     snr_signal = mean_signal_above_bg / hf_noise if hf_noise > 0 else 0
     snr_signal_db = 20 * np.log10(max(snr_signal, 1e-6))
 
-    # PixInsight-style relative dispersion SNR (AvgDev / Noise)
     mean_dev = float(np.mean(np.abs(sample - bg_median)))
-    snr_pixinsight = mean_dev / hf_noise if hf_noise > 0 else 0
-    snr_pixinsight_db = 20 * np.log10(max(snr_pixinsight, 1e-6))
+    pi_sigma = compute_pi_image_scale(sample, median_val)
+    snr_pixinsight = (pi_sigma / hf_noise) ** 2 if hf_noise > 0 else 0
+    snr_pixinsight_db = 10 * np.log10(max(snr_pixinsight, 1e-6))
+    snr_avgdev = mean_dev / hf_noise if hf_noise > 0 else 0
 
     # Star roundness measurement
     if star_peaks is None:
@@ -450,6 +600,19 @@ def analyze_channel(ch_name, img, header_info=None, workers=4, star_peaks=None):
         avg_roundness = med_roundness = min_roundness = max_roundness = 0.0
         avg_fwhm = med_fwhm = min_fwhm = max_fwhm = 0.0
 
+    star_fluxes = measure_star_fluxes(img, star_roundness, noise_sigma=hf_noise, global_bg=bg_median)
+    valid_fluxes = [s for s in star_fluxes if s['flux'] > 0]
+    psf_flux_total = float(sum(s['flux'] for s in valid_fluxes))
+    psf_mean_flux_total = float(sum(s['mean_flux'] for s in valid_fluxes))
+    psf_power_total = float(sum(s['flux'] ** 2 for s in valid_fluxes))
+    psf_mean_power_total = float(sum(s['mean_flux'] ** 2 for s in valid_fluxes))
+    psf_count = len(valid_fluxes)
+    below_median = sample[sample < median_val]
+    m_star = float(np.mean(median_val - below_median)) if below_median.size else 0.0
+    psf_snr = (1.316e-7 * psf_flux_total ** 2) / (4.987e6 * hf_noise ** 2) if hf_noise > 0 else 0.0
+    psf_snr_db = float(10 * np.log10(psf_snr)) if psf_snr > 0 else 0.0
+    psfsw = (5.326e-6 * psf_flux_total * psf_mean_flux_total) / (9.0e6 * hf_noise * m_star) if hf_noise > 0 and m_star > 0 else 0.0
+
     out = []
     out.append(f"--- Analysis for {ch_name} ---")
     out.append(f"Dimensions: {w} x {h} ({total_pixels:,} pixels)")
@@ -461,9 +624,11 @@ def analyze_channel(ch_name, img, header_info=None, workers=4, star_peaks=None):
     snr_db = 20 * np.log10(max(snr_bg_hf, 1e-6))
     out.append(f"Background SNR (Background / Noise): {snr_bg_hf:.2f} ({snr_db:.2f} dB)")
     out.append(f"Total Image Signal SNR (Net Signal / Noise): {snr_signal:.2f} ({snr_signal_db:.2f} dB)")
-    out.append(f"PixInsight Relative SNR (AvgDev / Noise): {snr_pixinsight:.2f} ({snr_pixinsight_db:.2f} dB)")
+    out.append(f"PixInsight SNR ((ImgScale/Noise)^2): {snr_pixinsight:.2f} ({snr_pixinsight_db:.2f} dB) [ImgScale={format_val(pi_sigma)}]")
     out.append(f"Star Roundness (1.0=round): avg={avg_roundness:.3f}  median={med_roundness:.3f}  min={min_roundness:.3f}  max={max_roundness:.3f}")
     out.append(f"Star FWHM (px):             avg={avg_fwhm:.2f}  median={med_fwhm:.2f}  min={min_fwhm:.2f}  max={max_fwhm:.2f}")
+    out.append(f"PSF Flux (FWTM aperture): total={format_val(psf_flux_total)}  meanFluxTotal={format_val(psf_mean_flux_total)}  valid={psf_count}/{num_stars} stars")
+    out.append(f"PixInsight PSF SNR: {psf_snr:.4g} ({psf_snr_db:.2f} dB)  PSF Signal Weight: {psfsw:.4g}")
 
     return {
         'channel': ch_name,
@@ -478,6 +643,8 @@ def analyze_channel(ch_name, img, header_info=None, workers=4, star_peaks=None):
         'snr_signal_db': snr_signal_db,
         'snr_pixinsight': snr_pixinsight,
         'snr_pixinsight_db': snr_pixinsight_db,
+        'snr_avgdev': snr_avgdev,
+        'pi_image_scale': pi_sigma,
         'mean_signal': mean_signal_above_bg,
         'mean_dev': mean_dev,
         'star_count': num_stars,
@@ -489,13 +656,79 @@ def analyze_channel(ch_name, img, header_info=None, workers=4, star_peaks=None):
         'star_fwhm_median': med_fwhm,
         'star_fwhm_min': min_fwhm,
         'star_fwhm_max': max_fwhm,
-        'star_details': star_roundness
+        'psf_flux_total': psf_flux_total,
+        'psf_mean_flux_total': psf_mean_flux_total,
+        'psf_power_total': psf_power_total,
+        'psf_mean_power_total': psf_mean_power_total,
+        'psf_count': psf_count,
+        'psf_snr': float(psf_snr),
+        'psf_snr_db': psf_snr_db,
+        'psfsw': float(psfsw),
+        'm_star': m_star,
+        'star_details': star_fluxes
     }
+
+
+def _load_fits_data(filepath, out_lines):
+    """Load the first image HDU of a FITS file. Returns (data, header) or (None, None)."""
+    try:
+        from astropy.io import fits
+    except ImportError:
+        _log("Error: astropy is required. Installing or running in appropriate venv.", error=True)
+        return None, None
+
+    with fits.open(filepath, memmap=False) as hdul:
+        buf = io.StringIO()
+        hdul.info(output=buf)
+        out_lines.append(buf.getvalue().rstrip())
+
+        for i, hdu in enumerate(hdul):
+            if hdu.data is not None:
+                out_lines.append(f"Using HDU {i} ({hdu.name}, shape={hdu.data.shape}, dtype={hdu.data.dtype})")
+                return hdu.data, hdu.header
+
+    _log(f"Error: No image data found in FITS extensions for {filepath}", error=True)
+    return None, None
+
+
+def _load_raster_image(filepath, out_lines):
+    """Load a PNG/JPEG image at native bit depth via Pillow. Returns an ndarray or None.
+
+    16-bit grayscale PNGs keep their full range; palette/CMYK images are
+    converted to RGB and alpha channels are dropped. Values are measured
+    as stored (no gamma linearization), so JPEG/sRGB files are ranked
+    as-is rather than as linear detector data.
+    """
+    try:
+        from PIL import Image
+    except ImportError:
+        _log("Error: Pillow is required for PNG/JPEG files. Install it with: pip install Pillow", error=True)
+        return None
+
+    try:
+        with Image.open(filepath) as im:
+            im.load()
+            image_format, mode = im.format, im.mode
+            if mode in ('P', 'CMYK', 'YCbCr'):
+                arr = np.asarray(im.convert('RGB'))
+            elif mode == 'RGBA':
+                arr = np.asarray(im)[:, :, :3]
+            elif mode == 'LA':
+                arr = np.asarray(im)[:, :, 0]
+            else:
+                arr = np.asarray(im)
+            data = np.array(arr, copy=True)
+    except Exception as e:
+        _log(f"Error: Could not read image file {filepath}: {e}", error=True)
+        return None
+
+    out_lines.append(f"Using {image_format} image (mode={mode}, shape={data.shape}, dtype={data.dtype})")
+    return data
 
 
 def analyze_fits(filepath, workers=None, dtype=np.float32, quiet=False):
     """
-    Opens and analyzes a single FITS image.
+    Opens and analyzes a single FITS, PNG or JPEG image.
     Uses multi-channel concurrency if 3D, and multi-core subtask concurrency per channel.
     """
     filepath = os.path.expanduser(filepath)
@@ -503,33 +736,19 @@ def analyze_fits(filepath, workers=None, dtype=np.float32, quiet=False):
         _log(f"Error: File not found: {filepath}", error=True)
         return None
 
-    try:
-        from astropy.io import fits
-    except ImportError:
-        _log("Error: astropy is required. Installing or running in appropriate venv.", error=True)
-        return None
-
     if workers is None:
         workers = os.cpu_count() or 4
 
     out_lines = []
     out_lines.append(f"Opening {filepath}...")
-    with fits.open(filepath, memmap=False) as hdul:
-        buf = io.StringIO()
-        hdul.info(output=buf)
-        out_lines.append(buf.getvalue().rstrip())
-
-        data = None
-        header = None
-        for i, hdu in enumerate(hdul):
-            if hdu.data is not None:
-                data = hdu.data
-                header = hdu.header
-                out_lines.append(f"Using HDU {i} ({hdu.name}, shape={data.shape}, dtype={data.dtype})")
-                break
-
+    if os.path.splitext(filepath)[1].lower() in ('.png', '.jpg', '.jpeg'):
+        data = _load_raster_image(filepath, out_lines)
+        header = {}
         if data is None:
-            _log(f"Error: No image data found in FITS extensions for {filepath}", error=True)
+            return None
+    else:
+        data, header = _load_fits_data(filepath, out_lines)
+        if data is None:
             return None
 
     keys_to_check = ['EXPTIME', 'EXPOSURE', 'GAIN', 'EGAIN', 'ISOSPEED', 'READNOIS', 'BAYERPAT', 'FILTER', 'OBJECT', 'INSTRUME', 'TELESCOP']
@@ -617,16 +836,26 @@ def analyze_fits(filepath, workers=None, dtype=np.float32, quiet=False):
         lum_snr_sig_db = float(20 * np.log10(max(lum_snr_sig, 1e-6)))
 
         lum_mean_dev = float(np.mean(np.abs(lum_sample - lum_bg_med)))
-        lum_snr_pi = float(lum_mean_dev / lum_hf_noise if lum_hf_noise > 0 else 0)
-        lum_snr_pi_db = float(20 * np.log10(max(lum_snr_pi, 1e-6)))
+        lum_pi_sigma = compute_pi_image_scale(lum_sample, lum_bg_res['median_val'])
+        lum_snr_pi = float((lum_pi_sigma / lum_hf_noise) ** 2 if lum_hf_noise > 0 else 0)
+        lum_snr_pi_db = float(10 * np.log10(max(lum_snr_pi, 1e-6)))
 
         ch_summary = " | ".join([f"{r['channel']}: {r['snr_bg_hf']:.2f} ({r['snr_db']:.2f} dB)" for r in results])
+
+        psf_flux_total = float(sum(r.get('psf_flux_total', 0.0) for r in results))
+        psf_mean_flux_total = float(sum(r.get('psf_mean_flux_total', 0.0) for r in results))
+        psf_count_total = int(sum(r.get('psf_count', 0) for r in results))
+        psf_snr_mean = float(np.mean([r.get('psf_snr', 0.0) for r in results])) if results else 0.0
+        psf_snr_db_mean = float(10 * np.log10(psf_snr_mean)) if psf_snr_mean > 0 else 0.0
+        psfsw_mean = float(np.mean([r.get('psfsw', 0.0) for r in results])) if results else 0.0
 
         total_summary.append(f"Image Type:                     {combo_type} ({lum.shape[1]} x {lum.shape[0]} px)")
         total_summary.append(f"Total Image Background SNR:     {lum_snr_bg:.2f} ({lum_snr_bg_db:.2f} dB) [Luminance]")
         total_summary.append(f"Co-added Image Background SNR:  {snr_quad:.2f} ({snr_quad_db:.2f} dB) [Quadrature Sum]")
         total_summary.append(f"Total Image Signal SNR:         {lum_snr_sig:.2f} ({lum_snr_sig_db:.2f} dB) [Net Astronomical Signal / Noise]")
-        total_summary.append(f"PixInsight Relative SNR:        {lum_snr_pi:.2f} ({lum_snr_pi_db:.2f} dB) [AvgDev / Noise]")
+        total_summary.append(f"PixInsight SNR:                 {lum_snr_pi:.2f} ({lum_snr_pi_db:.2f} dB) [ImgScale={format_val(lum_pi_sigma)}]")
+        total_summary.append(f"PSF Flux Total:                 {format_val(psf_flux_total)} [summed across channels]")
+        total_summary.append(f"PixInsight PSF SNR:             {psf_snr_mean:.4g} ({psf_snr_db_mean:.2f} dB) [mean across channels]  PSF Signal Weight: {psfsw_mean:.4g}")
         total_summary.append(f"Per-Channel Background SNR:     {ch_summary}")
 
         summary_data = {
@@ -638,7 +867,14 @@ def analyze_fits(filepath, workers=None, dtype=np.float32, quiet=False):
             'lum_snr_sig': lum_snr_sig,
             'lum_snr_sig_db': lum_snr_sig_db,
             'lum_snr_pi': lum_snr_pi,
-            'lum_snr_pi_db': lum_snr_pi_db
+            'lum_snr_pi_db': lum_snr_pi_db,
+            'lum_pi_sigma': lum_pi_sigma,
+            'psf_flux_total': psf_flux_total,
+            'psf_mean_flux_total': psf_mean_flux_total,
+            'psf_count': psf_count_total,
+            'psf_snr': psf_snr_mean,
+            'psf_snr_db': psf_snr_db_mean,
+            'psfsw': psfsw_mean
         }
     else:
         res = results[0]
@@ -647,7 +883,9 @@ def analyze_fits(filepath, workers=None, dtype=np.float32, quiet=False):
         total_summary.append(f"Image Type:                     Monochrome / Single-Channel ({w} x {h} px)")
         total_summary.append(f"Total Image Background SNR:     {res['snr_bg_hf']:.2f} ({res['snr_db']:.2f} dB)")
         total_summary.append(f"Total Image Signal SNR:         {res['snr_signal']:.2f} ({res['snr_signal_db']:.2f} dB) [Net Astronomical Signal / Noise]")
-        total_summary.append(f"PixInsight Relative SNR:        {res['snr_pixinsight']:.2f} ({res['snr_pixinsight_db']:.2f} dB) [AvgDev / Noise]")
+        total_summary.append(f"PixInsight SNR:                 {res['snr_pixinsight']:.2f} ({res['snr_pixinsight_db']:.2f} dB) [ImgScale={format_val(res['pi_image_scale'])}]")
+        total_summary.append(f"PSF Flux Total:                 {format_val(res['psf_flux_total'])}  meanFluxTotal={format_val(res['psf_mean_flux_total'])}  valid={res['psf_count']} stars")
+        total_summary.append(f"PixInsight PSF SNR:             {res['psf_snr']:.4g} ({res['psf_snr_db']:.2f} dB)  PSF Signal Weight: {res['psfsw']:.4g}")
 
         summary_data = {
             'type': 'Monochrome',
@@ -656,7 +894,14 @@ def analyze_fits(filepath, workers=None, dtype=np.float32, quiet=False):
             'snr_signal': res['snr_signal'],
             'snr_signal_db': res['snr_signal_db'],
             'snr_pixinsight': res['snr_pixinsight'],
-            'snr_pixinsight_db': res['snr_pixinsight_db']
+            'snr_pixinsight_db': res['snr_pixinsight_db'],
+            'pi_image_scale': res['pi_image_scale'],
+            'psf_flux_total': res['psf_flux_total'],
+            'psf_mean_flux_total': res['psf_mean_flux_total'],
+            'psf_count': res['psf_count'],
+            'psf_snr': res['psf_snr'],
+            'psf_snr_db': res['psf_snr_db'],
+            'psfsw': res['psfsw']
         }
 
     # Aggregate star roundness and FWHM across all channels
@@ -715,7 +960,7 @@ def _open_with_viewer(path):
 
 
 def _write_svg_summary(rows, output_path):
-    """Dependency-free SVG line chart of SNR, Roundness, FWHM and Quality.
+    """Dependency-free SVG line chart of SNR, PSF SNR, Roundness, FWHM and Quality.
 
     Used as a fallback when matplotlib is unavailable (e.g. inside Siril's
     bundled Python). Produces a valid SVG viewable in any browser or image
@@ -726,7 +971,8 @@ def _write_svg_summary(rows, output_path):
     n = len(rows)
     names = [r['name'] for r in rows]
     series = [
-        ("PixInsight Relative SNR (dB)", [r['snr'] for r in rows], "#4aa3ff"),
+        ("SNR (dB)", [r['snr'] for r in rows], "#4aa3ff"),
+        ("PSF SNR (dB)", [r.get('psf_snr_db', 0.0) for r in rows], "#ffb84d"),
         ("Star Roundness (1.0 = round)", [r['roundness'] for r in rows], "#5fd35f"),
         ("Star FWHM (px, lower is better)", [r['fwhm'] for r in rows], "#ff6b6b"),
         ("Quality (0-1, higher is better)", [r.get('quality', 0.0) for r in rows], "#c58bff"),
@@ -808,7 +1054,7 @@ def _write_svg_summary(rows, output_path):
 def plot_directory_summary(rows, output_path=None, show=True):
     """Plots SNR, Roundness, FWHM and Quality across multiple measured images.
 
-    Generates a dependency-free four-panel SVG chart (one panel per metric) with
+    Generates a dependency-free five-panel SVG chart (one panel per metric) with
     one point per file, then opens it with the system viewer. Works inside Siril's
     bundled Python without matplotlib.
 
@@ -854,7 +1100,7 @@ def plot_directory_summary(rows, output_path=None, show=True):
 
 def analyze_directory(directory, workers=None, reject_pct=None, recursive=False, summary_sink=None, plot=True, quiet=False, prefix=None):
     """
-    Analyzes every FITS file in ``directory`` (sorted) and prints a combined
+    Analyzes every FITS, PNG or JPEG file in ``directory`` (sorted) and prints a combined
     summary table. Optionally filters filenames by ``prefix`` and flags the
     worst ``reject_pct`` of images by a composite quality score (SNR, star
     count, roundness, FWHM) so you can exclude them from a stack. Returns a
@@ -865,12 +1111,12 @@ def analyze_directory(directory, workers=None, reject_pct=None, recursive=False,
         _log(f"Error: Not a directory: {directory}", error=True)
         return None
 
-    fits_exts = ('.fits', '.fit', '.fts', '.fz')
+    image_exts = ('.fits', '.fit', '.fts', '.fz', '.png', '.jpg', '.jpeg')
 
     if recursive:
         target_dirs = sorted(
             root for root, _, files in os.walk(directory)
-            if any(f.lower().endswith(fits_exts) and (not prefix or f.startswith(prefix)) for f in files)
+            if any(f.lower().endswith(image_exts) and (not prefix or f.startswith(prefix)) for f in files)
         )
         sink = []
         all_results = []
@@ -889,33 +1135,46 @@ def analyze_directory(directory, workers=None, reject_pct=None, recursive=False,
     files = sorted(
         os.path.join(directory, f)
         for f in os.listdir(directory)
-        if f.lower().endswith(fits_exts) and (not prefix or f.startswith(prefix))
+        if f.lower().endswith(image_exts) and (not prefix or f.startswith(prefix))
     )
     if not files:
-        msg = f"Error: No FITS files found in {directory}"
+        msg = f"Error: No image files found in {directory}"
         if prefix:
             msg += f" matching prefix '{prefix}'"
         _log(msg, error=True)
         return None
 
-    _log(f"Found {len(files)} FITS file(s) in {directory}")
-    all_results = []
-    for fpath in files:
+    _log(f"Found {len(files)} image file(s) in {directory}")
+
+    def _analyze_one(fpath):
         if quiet:
             _log(f"Processing: {os.path.basename(fpath)}")
         else:
             _log(f"\n{'='*70}\nProcessing: {fpath}\n{'='*70}")
-        res = analyze_fits(fpath, workers=workers, quiet=quiet)
-        if res is not None:
-            all_results.append((fpath, res))
+        return fpath, analyze_fits(fpath, workers=1, quiet=quiet)
+
+    file_workers = max(1, min(workers or (os.cpu_count() or 1), 2, len(files)))
+    if file_workers > 1:
+        with ThreadPoolExecutor(max_workers=file_workers) as pool:
+            all_results = [(f, r) for f, r in pool.map(_analyze_one, files) if r is not None]
+    else:
+        all_results = []
+        for fpath in files:
+            if quiet:
+                _log(f"Processing: {os.path.basename(fpath)}")
+            else:
+                _log(f"\n{'='*70}\nProcessing: {fpath}\n{'='*70}")
+            res = analyze_fits(fpath, workers=workers, quiet=quiet)
+            if res is not None:
+                all_results.append((fpath, res))
 
     if not all_results:
-        _log("No FITS files could be analyzed.")
+        _log("No image files could be analyzed.")
         return None
 
     # Combined summary table
     rows = []
-    snrs, rounds, fwhms = [], [], []
+    snrs, rounds, fwhms, psf_snrs = [], [], [], []
     max_name_len = 0
     max_type_len = 0
     for fpath, res in all_results:
@@ -923,16 +1182,18 @@ def analyze_directory(directory, workers=None, reject_pct=None, recursive=False,
         name = os.path.basename(fpath)
         max_name_len = max(max_name_len, len(name))
         snr = float(s.get('snr_pixinsight_db', s.get('lum_snr_pi_db', 0)) or 0)
+        psf_snr_db = float(s.get('psf_snr_db', 0) or 0)
         rnd = float(s.get('star_roundness_avg', 0) or 0)
         fwhm = float(s.get('star_fwhm_avg', 0) or 0)
         ftype = str(s.get('type', '?'))
         max_type_len = max(max_type_len, len(ftype))
-        snrs.append(snr); rounds.append(rnd); fwhms.append(fwhm)
+        snrs.append(snr); rounds.append(rnd); fwhms.append(fwhm); psf_snrs.append(psf_snr_db)
         rows.append({
             'name': name,
             'path': fpath,
             'type': ftype,
             'snr': snr,
+            'psf_snr_db': psf_snr_db,
             'roundness': rnd,
             'fwhm': fwhm,
             'quality': 0.0,
@@ -955,9 +1216,9 @@ def analyze_directory(directory, workers=None, reject_pct=None, recursive=False,
     # Build format strings with dynamic file/type column widths (no truncation).
     fwidth = max(max_name_len, len("AVERAGE"))
     twidth = max(max_type_len, len("Type"))
-    f_row = lambda row: f"{row['name']:<{fwidth}} {row['type']:<{twidth}} {row['snr']:>9.2f} {row['roundness']:>10.3f} {row['fwhm']:>8.2f} {row['quality']:>8.3f}"
-    f_avg = f"{'AVERAGE':<{fwidth}} {'':<{twidth}} {float(np.mean(snrs)):>9.2f} {float(np.mean(rounds)):>10.3f} {float(np.mean(fwhms)):>8.2f} {float(np.mean([r['quality'] for r in rows])):>8.3f}"
-    header = f"{'File':<{fwidth}} {'Type':<{twidth}} {'PI SNR(dB)':>10} {'Roundness':>10} {'FWHM':>8} {'Quality':>8}"
+    f_row = lambda row: f"{row['name']:<{fwidth}} {row['type']:<{twidth}} {row['snr']:>9.2f} {row['psf_snr_db']:>11.2f} {row['roundness']:>10.3f} {row['fwhm']:>8.2f} {row['quality']:>8.3f}"
+    f_avg = f"{'AVERAGE':<{fwidth}} {'':<{twidth}} {float(np.mean(snrs)):>9.2f} {float(np.mean(psf_snrs)):>11.2f} {float(np.mean(rounds)):>10.3f} {float(np.mean(fwhms)):>8.2f} {float(np.mean([r['quality'] for r in rows])):>8.3f}"
+    header = f"{'File':<{fwidth}} {'Type':<{twidth}} {'SNR(dB)':>10} {'PSF SNR(dB)':>11} {'Roundness':>10} {'FWHM':>8} {'Quality':>8}"
 
     table_lines = []
     table_lines.append(header)
@@ -1072,7 +1333,7 @@ def main():
         except ImportError:
             pass
 
-    usage = (f"Usage: {os.path.basename(sys.argv[0])} <fits_file_or_dir> "
+    usage = (f"Usage: {os.path.basename(sys.argv[0])} <image_file_or_dir> "
              "[workers] [--reject X%] [-r|--recursive] [-j N] [--no-plot] [-q|--quiet] [--prefix STR]")
 
     # Parse options from sys.argv regardless of sirilpy availability.
@@ -1157,7 +1418,7 @@ def main():
             if target is None:
                 target = _detect_siril_target(s, siril)
             if target is None:
-                _log("Error: No FITS file or directory specified", error=True)
+                _log("Error: No image file or directory specified", error=True)
                 sys.exit(1)
         else:
             # No sirilpy: a target is required
