@@ -34,7 +34,8 @@ SPDX-License-Identifier: GPL-3.0-or-later
 0.2.6 	Add aberration correction to SetiAstroPro CC sharpen
 0.2.7	Add GUI to create executable config file
 0.2.8   Removes CosmicClarity denoise and sharpen, adds AutoGradientRemoval
-0.2.9   Add SyQon starless, sharpen and denoise. Removes synthstar   
+0.2.9   Add SyQon starless, sharpen and denoise. Removes synthstar
+0.3.0 	Add support for SAS CC AI4/AI5, plus code clean up
 """
 
 import sys
@@ -45,7 +46,7 @@ import sirilpy as s
 import argparse
 import re
 
-VERSION = "0.2.9"
+VERSION = "0.3.0"
 
 # PyQt6 for GUI
 try:
@@ -57,11 +58,34 @@ except ImportError:
 	# Silently fail if PyQt6 is not installed, as it's optional for CLI mode.
 	pass
 
+FITS_EXTENSIONS = ('.fits', '.fit', '.fts', '.fz')
+
 original_images = []
 processed_images = []
 
-def create_execute_config(config_file_path, ):
-	utility = config_file_path.split('_')[1].split('.')[0]
+def get_pending_images(workdir):
+	os.chdir(workdir)
+	return [
+		image for image in os.listdir()
+		if image.endswith(FITS_EXTENSIONS) and image not in processed_images
+	]
+
+def get_newest_fits_image(workdir):
+	os.chdir(workdir)
+	newest = max(
+		(
+			entry for entry in os.scandir(workdir)
+			if entry.is_file() and entry.name.endswith(FITS_EXTENSIONS)
+		),
+		key=lambda entry: entry.stat().st_mtime,
+		default=None,
+	)
+	if newest is None:
+		raise FileNotFoundError(f"No FITS image found in {workdir}")
+	return newest.name
+
+def create_execute_config(config_file_path):
+	utility = os.path.basename(config_file_path).split('_')[1].split('.')[0]
 	start_dir = ""  # e.g., "/home/user" or "" for default
 	file_filter = "All Files (*)"
 	file_path, _ = QFileDialog.getOpenFileName(parent=None, caption=f"Select the executable for {utility}", directory=start_dir, filter=file_filter)
@@ -70,367 +94,303 @@ def create_execute_config(config_file_path, ):
 		print("Selected file:", file_path)
 		with open(config_file_path, 'w') as file:
 			file.write(file_path)
-		sys.exit(0)
+		return file_path
+	print("No file selected")
+	return None
+
+def _get_saspro_paths():
+	config_dir = siril.get_siril_configdir()
+	config_file_path = os.path.join(config_dir, "sirilcc_saspro.conf")
+	if os.path.isfile(config_file_path):
+		with open(config_file_path, 'r') as file:
+			executable_path = file.readline().strip()
+	elif len(sys.argv) == 1 and 'QFileDialog' in globals():
+		executable_path = create_execute_config(config_file_path)
+		if not executable_path:
+			raise RuntimeError("SetiAstro Suite Pro executable selection was cancelled.")
 	else:
-		print("No file selected")
-		sys.exit(0)
+		raise FileNotFoundError(
+			f"Executable not configured. Please create file 'sirilcc_saspro.conf' in your siril config directory {config_dir} with a line containing the path to setiastrosuitepro."
+		)
+	python_path = executable_path.replace("setiastrosuitepro", "python")
+	return python_path, executable_path
+
+def _run_saspro_cc(workdir, progress_label, build_cc_args):
+	os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+	python_path, executable_path = _get_saspro_paths()
+	percent_re = re.compile(r"(\d+\.?\d*)%")
+	my_env = os.environ.copy()
+	my_env.pop("PYTHONPATH", None)
+
+	for image in get_pending_images(workdir):
+		siril.log(image)
+		cmd = [python_path, executable_path, *build_cc_args(image)]
+		print(" ".join(cmd))
+
+		process = subprocess.Popen(
+			cmd, shell=False, env=my_env,
+			stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+			text=True, encoding='utf-8'
+		)
+		if process.stdout:
+			for line in iter(process.stdout.readline, ''):
+				line = line.strip()
+				if not line:
+					continue
+				m = percent_re.search(line)
+				if m:
+					try:
+						pct = float(m.group(1))
+						siril.update_progress(progress_label, pct / 100.0)
+					except ValueError:
+						siril.log(line)
+				else:
+					siril.log(line)
+		returncode = process.wait()
+		if returncode != 0:
+			raise RuntimeError(f"SetiAstro CC {progress_label} failed on {image} with exit code {returncode}")
+		processed_images.append(image)
 
 # ==============================================================================
 # Prototype sirilpy processing script
 # ==============================================================================
 
-def abe(workdir):
-	os.chdir(workdir)
-	for image in os.listdir():
-		if image.endswith(('.fits', '.fit', '.fts', '.fz')) and image not in processed_images:
-			siril.log("Starting background extraction on " + image)
-			siril.cmd("load", image)
-			siril.cmd(f"pyscript AutoBGE.py -npoints {npoints} -polydegree {polydegree} -rbfsmooth {rbfsmooth}")
-			newimage = (f"{(image).rsplit('.', 1)[0]}_ab{npoints}-{polydegree}-{rbfsmooth}")
-			siril.cmd("save", newimage)
-			processed_images.append(f"{image}")
+def abe(workdir, npoints, polydegree, rbfsmooth):
+	for image in get_pending_images(workdir):
+		siril.log("Starting background extraction on " + image)
+		siril.cmd("load", image)
+		siril.cmd(f"pyscript AutoBGE.py -npoints {npoints} -polydegree {polydegree} -rbfsmooth {rbfsmooth}")
+		newimage = f"{os.path.splitext(image)[0]}_ab{npoints}-{polydegree}-{rbfsmooth}"
+		siril.cmd("save", newimage)
+		processed_images.append(image)
 
-def agr(workdir):
-	os.chdir(workdir)
-	for image in os.listdir():
-		if image.endswith(('.fits', '.fit', '.fts', '.fz')) and image not in processed_images:
-			siril.log("Starting gradient extraction on " + image)
-			siril.cmd("load", image)
-			siril.cmd(f"pyscript AutoGradientRemoval.py -scale {scale} -smoothness {smoothness} -protect_threshold {protect_threshold} -protect_amount {protect_amount} -downsample {downsample} -mode subtract")
-			newimage = (f"{(image).rsplit('.', 1)[0]}_ag{scale}-{smoothness}-{protect_threshold}-{protect_amount}-{downsample}")
-			siril.cmd("save", newimage)
-			processed_images.append(f"{image}")			
+def agr(workdir, scale, smoothness, protect_threshold, protect_amount, downsample):
+	for image in get_pending_images(workdir):
+		siril.log("Starting gradient extraction on " + image)
+		siril.cmd("load", image)
+		siril.cmd(f"pyscript AutoGradientRemoval.py -scale {scale} -smoothness {smoothness} -protect_threshold {protect_threshold} -protect_amount {protect_amount} -downsample {downsample} -mode subtract")
+		newimage = f"{os.path.splitext(image)[0]}_ag{scale}-{smoothness}-{protect_threshold}-{protect_amount}-{downsample}"
+		siril.cmd("save", newimage)
+		processed_images.append(image)
 
 def autostretch(workdir):
-	os.chdir(workdir)
-	for image in os.listdir():
-		if image.endswith(('.fits', '.fit', '.fts', '.fz')) and image not in processed_images:
-			siril.log("Auto stretching " + image)
-			siril.cmd("load", image)
-			siril.cmd("autostretch -linked")
-			newimage = (f"{os.path.splitext(image)[0]}_as")
-			siril.cmd("save", newimage)
-			processed_images.append(f"{image}")
+	for image in get_pending_images(workdir):
+		siril.log("Auto stretching " + image)
+		siril.cmd("load", image)
+		siril.cmd("autostretch -linked")
+		newimage = f"{os.path.splitext(image)[0]}_as"
+		siril.cmd("save", newimage)
+		processed_images.append(image)
 
-def bkg(workdir):
-	os.chdir(workdir)
-	for image in os.listdir():
-		if image.endswith(('.fits', '.fit', '.fts', '.fz')) and image not in processed_images:
-			siril.log("Starting background extraction on " + image)
-			siril.cmd("load", image)
-			siril.cmd("subsky -rbf -samples=20 -tolerance=1.0 -smooth=" + smooth)
-			newimage = (f"{(image).rsplit('.', 1)[0]}_b{smooth}")
-			siril.cmd("save", newimage)
-			processed_images.append(f"{image}")
+def bkg(workdir, smooth):
+	for image in get_pending_images(workdir):
+		siril.log("Starting background extraction on " + image)
+		siril.cmd("load", image)
+		siril.cmd("subsky -rbf -samples=20 -tolerance=1.0 -smooth=" + smooth)
+		newimage = f"{os.path.splitext(image)[0]}_b{smooth}"
+		siril.cmd("save", newimage)
+		processed_images.append(image)
 			
-def bkg_GraX(workdir):
-	os.chdir(workdir)
-	for image in os.listdir():
-		if image.endswith(('.fits', '.fit', '.fts', '.fz')) and image not in processed_images:
-			siril.log("Starting GraXpert background extraction on " + image)			
-			siril.cmd("load", image)
-			siril.cmd("pyscript GraXpert-AI.py -bge -smoothing " + bkgGraX)
-			newimage = (f"{(image).rsplit('.', 1)[0]}_bg{bkgGraX}")
-			siril.cmd("save", newimage)
-			processed_images.append(f"{image}")
+def bkg_GraX(workdir, bkg_grax):
+	for image in get_pending_images(workdir):
+		siril.log("Starting GraXpert background extraction on " + image)
+		siril.cmd("load", image)
+		siril.cmd("pyscript GraXpert-AI.py -bge -smoothing " + bkg_grax)
+		newimage = f"{os.path.splitext(image)[0]}_bg{bkg_grax}"
+		siril.cmd("save", newimage)
+		processed_images.append(image)
 
-def crop(workdir):
-	os.chdir(workdir)
-	for image in os.listdir():
-		if image.endswith(('.fits', '.fit', '.fts', '.fz')) and image not in processed_images:
-			for c in args.crop:
-				siril.log(f"Cropping {image} by {c}%")			
-				siril.cmd("load", image)
-				x_crop = (float(siril.get_image_fits_header(return_as='dict')['NAXIS1']) * (float(c) / 100.0))
-				y_crop = (float(siril.get_image_fits_header(return_as='dict')['NAXIS2']) * (float(c) / 100.0))
-				x = (float(siril.get_image_fits_header(return_as='dict')['NAXIS1']) - (float(x_crop) * 2.0))			
-				y = (float(siril.get_image_fits_header(return_as='dict')['NAXIS2']) - (float(y_crop) * 2.0))
-				siril.cmd(f"crop {x_crop} {y_crop} {x} {y}")
-				newimage = (f"{(image).rsplit('.', 1)[0]}_c{c}")
-				siril.cmd("save", newimage)
-				processed_images.append(f"{image}")				
+def crop(workdir, crop_values):
+	for image in get_pending_images(workdir):
+		for c in crop_values:
+			siril.log(f"Cropping {image} by {c}%")
+			siril.cmd("load", image)
+			header = siril.get_image_fits_header(return_as='dict')
+			naxis1 = float(header['NAXIS1'])
+			naxis2 = float(header['NAXIS2'])
+			x_crop = naxis1 * (float(c) / 100.0)
+			y_crop = naxis2 * (float(c) / 100.0)
+			x = naxis1 - (x_crop * 2.0)
+			y = naxis2 - (y_crop * 2.0)
+			siril.cmd(f"crop {x_crop} {y_crop} {x} {y}")
+			newimage = f"{os.path.splitext(image)[0]}_c{c}"
+			siril.cmd("save", newimage)
+		processed_images.append(image)
 
 def denoise(workdir):
-	os.chdir(workdir)
-	for image in os.listdir():
-		if image.endswith(('.fits', '.fit', '.fts', '.fz')) and image not in processed_images:
-			siril.log("Starting denoise on " + image)
-			siril.cmd("load", image)
-			siril.cmd("denoise -indep -vst")
-			newimage = (f"{os.path.splitext(image)[0]}_d")
-			siril.cmd("save", newimage)
-			processed_images.append(f"{image}")
+	for image in get_pending_images(workdir):
+		siril.log("Starting denoise on " + image)
+		siril.cmd("load", image)
+		siril.cmd("denoise -indep -vst")
+		newimage = f"{os.path.splitext(image)[0]}_d"
+		siril.cmd("save", newimage)
+		processed_images.append(image)
 
-def denoise_GraX(workdir):
-	os.chdir(workdir)
-	for image in os.listdir():
-		if image.endswith(('.fits', '.fit', '.fts', '.fz')) and image not in processed_images:
-			siril.log("Starting GraXpert denoise on " + image)
-			siril.cmd("load", image)
-			siril.cmd("pyscript GraXpert-AI.py -gpu -denoise -strength " + denoiseGraX)
-			newimage = (f"{(image).rsplit('.', 1)[0]}_dg{denoiseGraX}")
-			siril.cmd("save", newimage)
-			processed_images.append(f"{image}")
+def denoise_GraX(workdir, denoise_grax):
+	for image in get_pending_images(workdir):
+		siril.log("Starting GraXpert denoise on " + image)
+		siril.cmd("load", image)
+		siril.cmd("pyscript GraXpert-AI.py -gpu -denoise -strength " + denoise_grax)
+		newimage = f"{os.path.splitext(image)[0]}_dg{denoise_grax}"
+		siril.cmd("save", newimage)
+		processed_images.append(image)
 
-def denoise_SyQon(workdir):
-	os.chdir(workdir)
-	for image in os.listdir():
-		if image.endswith(('.fits', '.fit', '.fts', '.fz')) and image not in processed_images:
-			siril.log("Starting Prism denoise on " + image)
-			siril.cmd("load", image)
-			siril.cmd(f"pyscript Prism.py --modulation {denoise_SyQon_strength} --tile-size 512 --overlap 64 --pad 96 --stretch-method statistical --stretch-target 0.25")
-			newimage = (f"{(image).rsplit('.', 1)[0]}_dsy-{denoise_SyQon_strength}")
-			siril.cmd("save", newimage)
-			processed_images.append(f"{image}")
+def denoise_SyQon(workdir, strength):
+	for image in get_pending_images(workdir):
+		siril.log("Starting Prism denoise on " + image)
+		siril.cmd("load", image)
+		siril.cmd(f"pyscript Prism.py --modulation {strength} --tile-size 512 --overlap 64 --pad 96 --stretch-method statistical --stretch-target 0.25")
+		newimage = f"{os.path.splitext(image)[0]}_dsy-{strength}"
+		siril.cmd("save", newimage)
+		processed_images.append(image)
 
-def denoise_SA(workdir):
-	os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-	config_dir = siril.get_siril_configdir()
-	if os.path.isfile (f"{config_dir}/sirilcc_saspro.conf"):
-		config_file_path = (f"{config_dir}/sirilcc_saspro.conf")
-		with open(config_file_path, 'r') as file:
-			executable_path = file.readline().strip()
-			python_path = executable_path.replace("setiastrosuitepro", "python")
-
-	else:
-		if len(sys.argv) == 1:
-			create_execute_config(f"{config_dir}/sirilcc_saspro.conf")
-			python_path = executable_path.replace("setiastrosuitepro", "python")			
-		else:
-			print(f"Executable not configured. Please create file 'sirilcc_saspro.conf' in your siril config directory {config_dir} with a line containing the path to setiastrosuitepro.")
-			sys.exit(1)
-		
-	for image in os.listdir():
-		if image.endswith(('.fits', '.fit', '.fts', '.fz')) and image not in processed_images:
-			siril.log(image)
-			newimage = (f"{(image).rsplit('.', 1)[0]}_dsa-{denoiseSA_mode}-{denoiseSA_luma_amount}-{denoiseSA_color_amount}.fit")
-			cmd = [python_path, executable_path, "cc", "denoise", "--gpu", "--denoise-mode", f"{denoiseSA_mode}", "--denoise-luma", f"{denoiseSA_luma_amount}", "--denoise-color", f"{denoiseSA_color_amount}", "--separate-channels", "-i", f"{image}", "-o", f"{newimage}"]
-			print(" ".join(cmd))
-			
-			my_env = os.environ.copy()
-			my_env.pop("PYTHONPATH", None)
-			process = subprocess.Popen(cmd, shell=False, env=my_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8')
-
-			percent_re = re.compile(r"(\d+\.?\d*)" + "%")
-			if process.stdout:
-				for line in iter(process.stdout.readline, ''):
-					line = line.strip()
-					if not line:
-						continue
-					m = percent_re.search(line)
-					if m:
-						try:
-							pct = float(m.group(1))
-							siril.update_progress(f"Denoise", pct / 100.0)
-						except ValueError:
-							siril.log(line)
-					else:
-							siril.log(line)
-			process.wait()
-			processed_images.append(f"{image}")		
+def denoise_SA(workdir, ai_model, mode, luma_amount, color_amount):
+	def build_args(image):
+		newimage = f"{os.path.splitext(image)[0]}_dsa-{mode}-{luma_amount}-{color_amount}.fit"
+		return [
+			"cc", "denoise", "--gpu", "--chunk-size", "128", "--overlap", "40",
+			"--denoise-mode", mode, "--denoise-luma", luma_amount,
+			"--denoise-color", color_amount, "--separate-channels",
+			"--ai-version", ai_model, "-i", image, "-o", newimage
+		]
+	_run_saspro_cc(workdir, "Denoise", build_args)
 
 def get_sensors_filters():
-		siril.connect()
-		siril.cmd("clear")
-		siril.cmd("SPCC_list", "oscsensor")
-		log = (siril.get_siril_log())
-		oscsensors = [((line.split(":",3)[3] if line.count(":")>=3 else line.split(":",1)[-1]).strip()) for line in log.replace("\x00","").splitlines()[2:] if line.strip()]
-		siril.cmd("clear")
-		siril.cmd("SPCC_list", "monosensor")
-		log = (siril.get_siril_log())
-		monosensors = [((line.split(":",3)[3] if line.count(":")>=3 else line.split(":",1)[-1]).strip()) for line in log.replace("\x00","").splitlines()[2:] if line.strip()]
-		siril.cmd("clear")
-		siril.cmd("SPCC_list", "oscfilter")
-		log = (siril.get_siril_log())
-		oscfilters = [((line.split(":",3)[3] if line.count(":")>=3 else line.split(":",1)[-1]).strip()) for line in log.replace("\x00","").splitlines()[2:] if line.strip()]
-		siril.cmd("clear")
-		siril.cmd("SPCC_list", "redfilter")
-		log = (siril.get_siril_log())
-		redfilters = [((line.split(":",3)[3] if line.count(":")>=3 else line.split(":",1)[-1]).strip()) for line in log.replace("\x00","").splitlines()[2:] if line.strip()]		
-		siril.cmd("clear")
-		siril.cmd("SPCC_list", "bluefilter")
-		log = (siril.get_siril_log())
-		bluefilters = [((line.split(":",3)[3] if line.count(":")>=3 else line.split(":",1)[-1]).strip()) for line in log.replace("\x00","").splitlines()[2:] if line.strip()]
-		siril.cmd("clear")
-		siril.cmd("SPCC_list", "greenfilter")
-		log = (siril.get_siril_log())
-		greenfilters = [((line.split(":",3)[3] if line.count(":")>=3 else line.split(":",1)[-1]).strip()) for line in log.replace("\x00","").splitlines()[2:] if line.strip()]		
+	list_names = ("oscsensor", "monosensor", "oscfilter", "redfilter", "bluefilter", "greenfilter")
+	results = []
+	siril.connect()
+	try:
+		for name in list_names:
+			siril.cmd("clear")
+			siril.cmd("SPCC_list", name)
+			log = siril.get_siril_log()
+			items = [
+				(line.split(":", 3)[3] if line.count(":") >= 3 else line.split(":", 1)[-1]).strip()
+				for line in log.replace("\x00", "").splitlines()[2:]
+				if line.strip()
+			]
+			results.append(items)
+	finally:
 		siril.disconnect()
-		return oscsensors, monosensors, oscfilters, redfilters, bluefilters, greenfilters
+	return tuple(results)
 			
 def multiprocess(workdir):
 	os.chdir(workdir)
-	base_directory = 'Processed_' 
+	base_directory = 'Processed_'
 	index = 1
-	while True:
-	    path = f"{base_directory}{index}"
-	    if os.path.isdir(path):
-	        index += 1  # Increment the index for the next iteration
-	    else:
-	        os.makedirs(f"{base_directory}{index}")
-	        break
+	while os.path.isdir(f"{base_directory}{index}"):
+		index += 1
+	target_dir = os.path.join(workdir, f"{base_directory}{index}")
+	os.makedirs(target_dir)
 	for image in os.listdir():
-		if image.endswith(('.fits', '.fit', '.fts', '.fz')) and image not in original_images:
-			shutil.move(image, (f"{workdir}/{base_directory}{index}"))
+		if image.endswith(FITS_EXTENSIONS) and image not in original_images:
+			shutil.move(image, target_dir)
 
-def pixelmath(workdir):
+def pixelmath(workdir, combine_factor):
 	os.chdir(workdir)
-	if args.starnet is not None:
-		combine_factor = args.starnet[2]
-	else: 
-		combine_factor = args.starless[2]
-	for starmask in os.listdir():
-		if starmask.startswith(("starnetmask", "starmask")):
-			stars = starmask
-	for starless in os.listdir():
-		if starless.startswith("starless"):	
-			less = starless
-	siril.cmd(f"PM '${less}$ + (${stars}$ * {combine_factor}) / 1 + ${less}$ * ${stars}$'")
+	stars = None
+	less = None
+	for entry in os.listdir():
+		if not entry.endswith(FITS_EXTENSIONS):
+			continue
+		if entry.startswith(("starnetmask", "starmask")):
+			stars = entry
+		elif entry.startswith("starless"):
+			less = entry
+	if stars is None or less is None:
+		raise FileNotFoundError(f"Could not find both starless and starmask FITS files in {workdir}")
+	siril.cmd(f"PM '${less}$ + (${stars}$ * {combine_factor}) / (1 + ${less}$ * ${stars}$)'")
 	newimage = f"{os.path.splitext(less.removeprefix('starless_'))[0]}_combined"
 	siril.cmd("save", newimage)
-	processed_images.append(f"{newimage}")
+	processed_images.extend([less, stars])
 
 def sharpen(workdir):
-	os.chdir(workdir)
-	for image in os.listdir():
-		if image.endswith(('.fits', '.fit', '.fts', '.fz')) and image not in processed_images:
-			siril.log("Starting sharpen on " + image)
-			siril.cmd("load", image)
-			siril.cmd("rl -gdstep=0.0003 -iters=40 -alpha=3000 -tv")
-			siril.cmd("rl -gdstep=0.0002 -iters=40 -alpha=3000 -tv")
-			siril.cmd("rl -gdstep=0.0001 -iters=40 -alpha=3000 -tv")
-			newimage = (f"{os.path.splitext(image)[0]}_ss")
-			siril.cmd("save", newimage)
-			processed_images.append(f"{image}")
+	for image in get_pending_images(workdir):
+		siril.log("Starting sharpen on " + image)
+		siril.cmd("load", image)
+		siril.cmd("rl -gdstep=0.0003 -iters=40 -alpha=3000 -tv")
+		siril.cmd("rl -gdstep=0.0002 -iters=40 -alpha=3000 -tv")
+		siril.cmd("rl -gdstep=0.0001 -iters=40 -alpha=3000 -tv")
+		newimage = f"{os.path.splitext(image)[0]}_ss"
+		siril.cmd("save", newimage)
+		processed_images.append(image)
 
-def sharpen_SA(workdir):
-	os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-	config_dir = siril.get_siril_configdir()
-	if os.path.isfile (f"{config_dir}/sirilcc_saspro.conf"):
-		config_file_path = (f"{config_dir}/sirilcc_saspro.conf")
-		with open(config_file_path, 'r') as file:
-			executable_path = file.readline().strip()
-			python_path = executable_path.replace("setiastrosuitepro", "python")
-	else:
-		if len(sys.argv) == 1:
-			create_execute_config(f"{config_dir}/sirilcc_saspro.conf")
-			python_path = executable_path.replace("setiastrosuitepro", "python")			
-		else:
-			print(f"Executable not configured. Please create file 'sirilcc_saspro.conf' in your siril config directory {config_dir} with a line containing the path to setiastrosuitepro.")
-			sys.exit(1)
-		
-	for image in os.listdir():
-		if image.endswith(('.fits', '.fit', '.fts', '.fz')) and image not in processed_images:
-			siril.log(image)
-			newimage = (f"{(image).rsplit('.', 1)[0]}_ssa-{sharpenSA_mode.rsplit( )[0]}-{sharpenSA_non_stellar_amount}-{sharpenSA_stellar_amount}.fit")
-			cmd = [python_path, executable_path, "cc", "sharpen", "--gpu", "--stellar-correct-mode", "correct_sharpen", "--sharpening-mode", f"{sharpenSA_mode}", "--nonstellar-amount", f"{sharpenSA_non_stellar_amount}", "--stellar-amount", f"{sharpenSA_stellar_amount}", "--auto-psf", "-i", f"{image}", "-o", f"{newimage}"]
-			print(" ".join(cmd))
+def sharpen_SA(workdir, ai_model, mode, stellar_amount, non_stellar_amount):
+	def build_args(image):
+		newimage = f"{os.path.splitext(image)[0]}_ssa-{mode.rsplit()[0]}-{non_stellar_amount}-{stellar_amount}.fit"
+		return [
+			"cc", "sharpen", "--gpu", "--chunk-size", "128", "--overlap", "40",
+			"--stellar-correct-mode", "correct_sharpen", "--sharpening-mode", mode,
+			"--nonstellar-amount", non_stellar_amount, "--stellar-amount", stellar_amount,
+			"--auto-psf", "--ai-version", ai_model, "-i", image, "-o", newimage
+		]
+	_run_saspro_cc(workdir, "Sharpen", build_args)
 			
-			my_env = os.environ.copy()
-			my_env.pop("PYTHONPATH", None)
-			process = subprocess.Popen(cmd, shell=False, env=my_env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8')
+def sharpen_GraX(workdir, mode, strength):
+	for image in get_pending_images(workdir):
+		siril.log("Starting GraXpert sharpen on " + image)
+		siril.cmd("load", image)
+		if mode in ("both", "object"):
+			siril.cmd("pyscript GraXpert-AI.py -gpu -deconv_obj -strength " + strength)
+		if mode in ("both", "stellar"):
+			siril.cmd("pyscript GraXpert-AI.py -gpu -deconv_stellar -strength " + strength)
+		newimage = f"{os.path.splitext(image)[0]}_sg{mode}{strength}"
+		siril.cmd("save", newimage)
+		processed_images.append(image)
 
-			percent_re = re.compile(r"(\d+\.?\d*)" + "%")
-			if process.stdout:
-				for line in iter(process.stdout.readline, ''):
-					line = line.strip()
-					if not line:
-						continue
-					m = percent_re.search(line)
-					if m:
-						try:
-							pct = float(m.group(1))
-							siril.update_progress(f"Sharpen", pct / 100.0)
-						except ValueError:
-							siril.log(line)
-					else:
-							siril.log(line)
-			process.wait()
-			processed_images.append(f"{image}")		
-			
-def sharpen_GraX(workdir):
-	os.chdir(workdir)
-	for image in os.listdir():
-		if image.endswith(('.fits', '.fit', '.fts', '.fz')) and image not in processed_images:
-			siril.log("Starting GraXpert sharpen on " + image)
-			siril.cmd("load", image)
-			if sharpenGraX_mode == "both":
-				siril.cmd("pyscript GraXpert-AI.py -gpu -deconv_obj -strength " + sharpenGraX_strength)
-				siril.cmd("pyscript GraXpert-AI.py -gpu -deconv_stellar -strength " + sharpenGraX_strength)
-			if sharpenGraX_mode == "object":
-				siril.cmd("pyscript GraXpert-AI.py -gpu -deconv_obj -strength " + sharpenGraX_strength)			
-			if sharpenGraX_mode == "stellar":
-				siril.cmd("pyscript GraXpert-AI.py -gpu -deconv_stellar -strength " + sharpenGraX_strength)			
-			newimage = (f"{(image).rsplit('.', 1)[0]}_sg{sharpenGraX_mode}{sharpenGraX_strength}")
-			siril.cmd("save", newimage)
-			processed_images.append(f"{image}")
+def sharpenSyQon(workdir, star_level, nebula_level):
+	for image in get_pending_images(workdir):
+		siril.log("Starting Parallax sharpen on " + image)
+		siril.cmd("load", image)
+		siril.cmd(f"pyscript Parallax.py --star-level {star_level} --sharpen {nebula_level} --linked --overlap 64 --tile 512 --pad 96")
+		newimage = f"{os.path.splitext(image)[0]}_ssy-{star_level}-{nebula_level}"
+		siril.cmd("save", newimage)
+		processed_images.append(image)
 
-def sharpenSyQon(workdir):
-	os.chdir(workdir)
-	for image in os.listdir():
-		if image.endswith(('.fits', '.fit', '.fts', '.fz')) and image not in processed_images:
-			siril.log("Starting Parallax sharpen on " + image)
-			siril.cmd("load", image)
-			siril.cmd(f"pyscript Parallax.py --star-level {sharpenSyQon_star} --sharpen {sharpenSyQon_nebula} --linked --overlap 64 --tile 512 --pad 96")			
-			newimage = (f"{(image).rsplit('.', 1)[0]}_ssy-{sharpenSyQon_star}-{sharpenSyQon_nebula}")
-			siril.cmd("save", newimage)
-			processed_images.append(f"{image}")
+def spcc(workdir, spcc_type, sensor, oscfilter=None, rfilter=None, gfilter=None, bfilter=None):
+	for image in get_pending_images(workdir):
+		siril.log("Starting SPCC on " + image)
+		siril.cmd("load", image)
+		siril.cmd("platesolve")
+		if spcc_type == 'OSC':
+			print(f'spcc "-oscsensor={sensor}" "-oscfilter={oscfilter}"')
+			siril.cmd(f'spcc "-oscsensor={sensor}" "-oscfilter={oscfilter}"')
+		elif spcc_type == 'mono':
+			siril.cmd(f'spcc "-monosensor={sensor}" "-rfilter={rfilter}" "-gfilter={gfilter}" "-bfilter={bfilter}"')
+		newimage = f"{os.path.splitext(image)[0]}_spcc"
+		siril.cmd("save", newimage)
+		processed_images.append(image)
 
-def spcc(workdir):
-	os.chdir(workdir)
-	for image in os.listdir():
-		if image.endswith(('.fits', '.fit', '.fts', '.fz')) and image not in processed_images:
-			siril.log("Starting SPCC on " + image)
-			siril.cmd("load", image)			
-			siril.cmd("platesolve")
-			if Type == 'OSC':
-				print(f'spcc \"-oscsensor={spcc_sensor}\" \"-oscfilter={spcc_oscfilter}\"')
-				siril.cmd(f'spcc \"-oscsensor={spcc_sensor}\" \"-oscfilter={spcc_oscfilter}\"')
-			if Type == 'mono':
-				siril.cmd(f'spcc \"-monosensor={spcc_sensor}\" \"-rfilter={spcc_rfilter}\" \"-gfilter={spcc_gfilter}\" \"-bfilter={spcc_bfilter}\"')
-			newimage = (f"{os.path.splitext(image)[0]}_spcc")
-			siril.cmd("save", newimage)
-#			os.remove(image)
-			processed_images.append(f"{image}")
-
-def starnet(workdir):
-	os.chdir(workdir)
-	image = max((entry for entry in os.scandir(workdir) if entry.is_file()), key=lambda entry: entry.stat().st_mtime, default=None).name
+def starnet(workdir, upscale_factor, stride):
+	image = get_newest_fits_image(workdir)
 	siril.log("Running starnet on " + image)
 	siril.cmd("load", image)
-	if args.starnet[0] == 2:
+	if upscale_factor == 2:
 		upscale = '--upsample'
-	elif args.starnet[0] == 1:
+	elif upscale_factor == 1:
 		upscale = ''
 	else:
-		print("Upscale factor needs to be a 1 or 2")
-		sys.exit(1)
-	stride = int(args.starnet[1])
-	siril.cmd(f"pyscript StarNet.py {upscale} --stride {stride} --linear")
-	newimage = (f"starless_{os.path.splitext(image)[0]}")
+		raise ValueError("Upscale factor needs to be 1 or 2")
+	siril.cmd(f"pyscript StarNet.py {upscale} --stride {int(stride)} --linear")
+	newimage = f"starless_{os.path.splitext(image)[0]}"
 	siril.cmd("save", newimage)
-	processed_images.append(f"{image}")
+	processed_images.append(image)
 
-def starless(workdir):
-	os.chdir(workdir)
-	image = max((entry for entry in os.scandir(workdir) if entry.is_file()), key=lambda entry: entry.stat().st_mtime, default=None).name
+def starless(workdir, tilesize, overlap):
+	image = get_newest_fits_image(workdir)
 	siril.log("Running starless on " + image)
 	siril.cmd("load", image)
-	tilesize = int(args.starless[0])
-	overlap = int(args.starless[1])
-	siril.cmd(f"pyscript Starless.py --tile-size {tilesize} --overlap {overlap}")
-	processed_images.append(f"{image}")
+	siril.cmd(f"pyscript Starless.py --tile-size {int(tilesize)} --overlap {int(overlap)}")
+	processed_images.append(image)
 			
-def statstretch(workdir):
-	os.chdir(workdir)
-	for image in os.listdir():
-		if image.endswith(('.fits', '.fit', '.fts', '.fz')) and image not in processed_images:
-			siril.log("Stretching " + image)
-			siril.cmd("load", image)
-			siril.cmd(f"pyscript Statistical_Stretch.py -linked -normalize -hdr -hdramount {stretch_hdr_amount} -hdrknee {stretch_hdr_knee} -boost {stretch_boost_amount}")
-			newimage = (f"{os.path.splitext(image)[0]}_ss{stretch_hdr_amount}-{stretch_hdr_knee}-{stretch_boost_amount}")
-			siril.cmd("save", newimage)
-			processed_images.append(f"{image}")			
+def statstretch(workdir, hdr_amount, hdr_knee, boost_amount):
+	for image in get_pending_images(workdir):
+		siril.log("Stretching " + image)
+		siril.cmd("load", image)
+		siril.cmd(f"pyscript Statistical_Stretch.py -linked -normalize -hdr -hdramount {hdr_amount} -hdrknee {hdr_knee} -boost {boost_amount}")
+		newimage = f"{os.path.splitext(image)[0]}_ss{hdr_amount}-{hdr_knee}-{boost_amount}"
+		siril.cmd("save", newimage)
+		processed_images.append(image)			
 
 def run_gui():
 	if 'QApplication' not in globals():
@@ -496,12 +456,12 @@ def run_gui():
 			self.overlap = QLineEdit("64")
 			self.overlap.setFixedWidth(40)
 			self.overlap.setEnabled(False)
-			self.combine_factor = QLineEdit("0.5")
-			self.combine_factor.setFixedWidth(40)
-			self.combine_factor.setEnabled(False)
+			self.starless_combine_factor = QLineEdit("0.5")
+			self.starless_combine_factor.setFixedWidth(40)
+			self.starless_combine_factor.setEnabled(False)
 			self.starless_cb.toggled.connect(self.tilesize.setEnabled)
 			self.starless_cb.toggled.connect(self.overlap.setEnabled)
-			self.starless_cb.toggled.connect(self.combine_factor.setEnabled)
+			self.starless_cb.toggled.connect(self.starless_combine_factor.setEnabled)
 			starless_layout = QHBoxLayout()
 			starless_layout.setSpacing(10)
 			starless_layout.addWidget(create_aligned_label("Tile size"))
@@ -509,7 +469,7 @@ def run_gui():
 			starless_layout.addWidget(create_aligned_label("Overlap"))
 			starless_layout.addWidget(self.overlap)
 			starless_layout.addWidget(create_aligned_label("Star factor:"))
-			starless_layout.addWidget(self.combine_factor)
+			starless_layout.addWidget(self.starless_combine_factor)
 			starless_layout.addStretch()
 			add_aligned_row(basic_form, self.starless_cb, starless_layout)
 			
@@ -520,12 +480,12 @@ def run_gui():
 			self.stride = QLineEdit("256")
 			self.stride.setFixedWidth(40)
 			self.stride.setEnabled(False)
-			self.combine_factor = QLineEdit("0.5")
-			self.combine_factor.setFixedWidth(40)
-			self.combine_factor.setEnabled(False)
+			self.starnet_combine_factor = QLineEdit("0.5")
+			self.starnet_combine_factor.setFixedWidth(40)
+			self.starnet_combine_factor.setEnabled(False)
 			self.starnet_cb.toggled.connect(self.scale_factor.setEnabled)
 			self.starnet_cb.toggled.connect(self.stride.setEnabled)
-			self.starnet_cb.toggled.connect(self.combine_factor.setEnabled)
+			self.starnet_cb.toggled.connect(self.starnet_combine_factor.setEnabled)
 			starnet_layout = QHBoxLayout()
 			starnet_layout.setSpacing(10)
 			starnet_layout.addWidget(create_aligned_label("Scale"))
@@ -533,7 +493,7 @@ def run_gui():
 			starnet_layout.addWidget(create_aligned_label("Stride"))
 			starnet_layout.addWidget(self.stride)
 			starnet_layout.addWidget(create_aligned_label("Star factor:"))
-			starnet_layout.addWidget(self.combine_factor)
+			starnet_layout.addWidget(self.starnet_combine_factor)
 			starnet_layout.addStretch()
 			add_aligned_row(basic_form, self.starnet_cb, starnet_layout)
 
@@ -597,29 +557,39 @@ def run_gui():
 			self.bkg_smooth.setFixedWidth(40)
 			self.bkg_smooth.setEnabled(False)
 			self.bkg_cb.toggled.connect(self.bkg_smooth.setEnabled)
-			bkg_layout = QHBoxLayout()
-			bkg_layout.setSpacing(10)
-			bkg_layout.addWidget(create_aligned_label("Smoothing"))
-			bkg_layout.addWidget(self.bkg_smooth)
-			bkg_layout.addStretch()
-			add_aligned_row(basic_form, self.bkg_cb, bkg_layout)
 
 			self.bkg_grax_cb = QCheckBox("GraXpert Bkg Extraction")
+			self.bkg_grax_cb.setFixedWidth(185)
 			self.bkg_grax_smooth = QLineEdit("0.5")
 			self.bkg_grax_smooth.setFixedWidth(40)
 			self.bkg_grax_smooth.setEnabled(False)
 			self.bkg_grax_cb.toggled.connect(self.bkg_grax_smooth.setEnabled)
-			bkg_grax_layout = QHBoxLayout()
-			bkg_grax_layout.setSpacing(10)
-			bkg_grax_layout.addWidget(create_aligned_label("Smoothing"))
-			bkg_grax_layout.addWidget(self.bkg_grax_smooth)
-			bkg_grax_layout.addStretch()
-			add_aligned_row(basic_form, self.bkg_grax_cb, bkg_grax_layout)
+
+			bkg_divider = QFrame()
+			bkg_divider.setFixedWidth(2)
+			bkg_divider.setStyleSheet("background-color: #777;")
+
+			bkg_layout = QHBoxLayout()
+			bkg_layout.setSpacing(0)
+			bkg_layout.addWidget(create_aligned_label("Smoothing"))
+			bkg_layout.addSpacing(10)
+			bkg_layout.addWidget(self.bkg_smooth)
+			bkg_layout.addSpacing(51)
+			bkg_layout.addWidget(bkg_divider)
+			bkg_layout.addSpacing(52)
+			bkg_layout.addWidget(self.bkg_grax_cb)
+			bkg_layout.addSpacing(10)
+			bkg_layout.addWidget(create_aligned_label("Smoothing"))
+			bkg_layout.addSpacing(10)
+			bkg_layout.addWidget(self.bkg_grax_smooth)
+			bkg_layout.addStretch()
+			add_aligned_row(basic_form, self.bkg_cb, bkg_layout)
 
 			self.spcc_cb = QCheckBox("SPCC")
 			self.spcc_sensor = QComboBox()
 			self.spcc_sensor.setFixedWidth(80)
 			self.osc_cb = QCheckBox("OSC")
+			self.osc_cb.setFixedWidth(95)
 			self.spcc_filter1 = QComboBox()
 			self.spcc_filter1.setFixedWidth(80)
 			self.spcc_filter2 = QComboBox()
@@ -655,27 +625,32 @@ def run_gui():
 			sharpen_form.addRow(self.sharpen_cb)
 
 			self.sharpen_ssa_cb = QCheckBox("Setiastro CC Sharpen")
+			self.sharpen_ssa_aimodel = QComboBox()
+			self.sharpen_ssa_aimodel.addItems(['AI4', 'AI5'])
 			self.sharpen_ssa_mode = QComboBox()
 			self.sharpen_ssa_mode.addItems(['Both', 'Stellar Only' ,'Non-Stellar Only'])
 			self.sharpen_ssa_stellar_amount = QLineEdit("0.5")
 			self.sharpen_ssa_non_stellar_amount = QLineEdit("0.5")
-			self.sharpen_ssa_mode.setFixedWidth(80)
+			self.sharpen_ssa_aimodel.setFixedWidth(80)
+			self.sharpen_ssa_aimodel.setEnabled(False)
+			self.sharpen_ssa_mode.setFixedWidth(130)
 			self.sharpen_ssa_mode.setEnabled(False)
 			for w in [self.sharpen_ssa_stellar_amount, self.sharpen_ssa_non_stellar_amount]:
 				w.setFixedWidth(40)
 				w.setEnabled(False)
-			self.sharpen_ssa_cb.toggled.connect(self.sharpen_ssa_mode.setEnabled)
-			self.sharpen_ssa_cb.toggled.connect(self.sharpen_ssa_stellar_amount.setEnabled)
-			self.sharpen_ssa_cb.toggled.connect(self.sharpen_ssa_non_stellar_amount.setEnabled)
+			self.sharpen_ssa_cb.toggled.connect(self.update_sharpen_ssa_options)
+			self.sharpen_ssa_aimodel.currentTextChanged.connect(self.update_sharpen_ssa_options)
 			self.sharpen_ssa_mode.currentTextChanged.connect(self.update_sharpen_ssa_options)
 			sharpen_ssa_layout = QHBoxLayout()
 			sharpen_ssa_layout.setSpacing(10)
-			sharpen_ssa_layout.addWidget(create_aligned_label("Mode"))
-			sharpen_ssa_layout.addWidget(self.sharpen_ssa_mode)
+			sharpen_ssa_layout.addWidget(create_aligned_label("AI mode"))
+			sharpen_ssa_layout.addWidget(self.sharpen_ssa_aimodel)
 			sharpen_ssa_layout.addWidget(create_aligned_label("Stellar"))
 			sharpen_ssa_layout.addWidget(self.sharpen_ssa_stellar_amount)
 			sharpen_ssa_layout.addWidget(create_aligned_label("Non-Stellar"))
 			sharpen_ssa_layout.addWidget(self.sharpen_ssa_non_stellar_amount)
+			sharpen_ssa_layout.addWidget(create_aligned_label("Mode"))
+			sharpen_ssa_layout.addWidget(self.sharpen_ssa_mode)
 			sharpen_ssa_layout.addStretch()
 			add_aligned_row(sharpen_form, self.sharpen_ssa_cb, sharpen_ssa_layout)
 
@@ -709,10 +684,13 @@ def run_gui():
 			self.sharpen_syqon_cb.toggled.connect(self.sharpen_syqon_star_strength.setEnabled)
 			self.sharpen_syqon_cb.toggled.connect(self.sharpen_syqon_nebula_strength.setEnabled)
 			sharpen_syqon_layout = QHBoxLayout()
-			sharpen_syqon_layout.setSpacing(10)
+			sharpen_syqon_layout.setSpacing(0)
 			sharpen_syqon_layout.addWidget(create_aligned_label("Star"))
+			sharpen_syqon_layout.addSpacing(10)
 			sharpen_syqon_layout.addWidget(self.sharpen_syqon_star_strength)	
+			sharpen_syqon_layout.addSpacing(50)
 			sharpen_syqon_layout.addWidget(create_aligned_label("Nebula"))
+			sharpen_syqon_layout.addSpacing(10)
 			sharpen_syqon_layout.addWidget(self.sharpen_syqon_nebula_strength)
 			sharpen_syqon_layout.addStretch()
 			add_aligned_row(sharpen_form, self.sharpen_syqon_cb, sharpen_syqon_layout)
@@ -726,9 +704,13 @@ def run_gui():
 			denoise_form.addRow(self.denoise_cb)
 			
 			self.denoise_dsa_cb = QCheckBox("Setiastro CC Denoise")
+			self.denoise_dsa_aimodel = QComboBox()
+			self.denoise_dsa_aimodel.addItems(['AI4', 'AI5'])
+			self.denoise_dsa_aimodel.setFixedWidth(80)
+			self.denoise_dsa_aimodel.setEnabled(False)
 			self.denoise_dsa_mode = QComboBox()
 			self.denoise_dsa_mode.addItems(['full', 'luminance'])
-			self.denoise_dsa_mode.setFixedWidth(80)
+			self.denoise_dsa_mode.setFixedWidth(130)
 			self.denoise_dsa_luma_amount = QLineEdit("0.5")
 			self.denoise_dsa_luma_amount.setFixedWidth(40)
 			self.denoise_dsa_color_amount = QLineEdit("0.5")
@@ -736,17 +718,18 @@ def run_gui():
 			self.denoise_dsa_mode.setEnabled(False)
 			self.denoise_dsa_luma_amount.setEnabled(False)
 			self.denoise_dsa_color_amount.setEnabled(False)			
-			self.denoise_dsa_cb.toggled.connect(self.denoise_dsa_mode.setEnabled)
-			self.denoise_dsa_cb.toggled.connect(self.denoise_dsa_luma_amount.setEnabled)
-			self.denoise_dsa_cb.toggled.connect(self.denoise_dsa_color_amount.setEnabled)			
+			self.denoise_dsa_cb.toggled.connect(self.update_denoise_dsa_options)
+			self.denoise_dsa_aimodel.currentTextChanged.connect(self.update_denoise_dsa_options)
 			denoise_dsa_layout = QHBoxLayout()
 			denoise_dsa_layout.setSpacing(10)
-			denoise_dsa_layout.addWidget(create_aligned_label("Mode"))
-			denoise_dsa_layout.addWidget(self.denoise_dsa_mode)
+			denoise_dsa_layout.addWidget(create_aligned_label("AI mode"))
+			denoise_dsa_layout.addWidget(self.denoise_dsa_aimodel)
 			denoise_dsa_layout.addWidget(create_aligned_label("Luma"))
 			denoise_dsa_layout.addWidget(self.denoise_dsa_luma_amount)
 			denoise_dsa_layout.addWidget(create_aligned_label("Color"))
 			denoise_dsa_layout.addWidget(self.denoise_dsa_color_amount)
+			denoise_dsa_layout.addWidget(create_aligned_label("Mode"))
+			denoise_dsa_layout.addWidget(self.denoise_dsa_mode)
 			denoise_dsa_layout.addStretch()
 			add_aligned_row(denoise_form, self.denoise_dsa_cb, denoise_dsa_layout)
 
@@ -755,25 +738,33 @@ def run_gui():
 			self.denoise_syqon_strength.setFixedWidth(40)
 			self.denoise_syqon_strength.setEnabled(False)
 			self.denoise_syqon_cb.toggled.connect(self.denoise_syqon_strength.setEnabled)
-			denoise_syqon_layout = QHBoxLayout()
-			denoise_syqon_layout.setSpacing(10)
-			denoise_syqon_layout.addWidget(create_aligned_label("Strength"))
-			denoise_syqon_layout.addWidget(self.denoise_syqon_strength)
-			denoise_syqon_layout.addStretch()
-			add_aligned_row(denoise_form, self.denoise_syqon_cb, denoise_syqon_layout)
-			scroll_layout.addWidget(denoise_group)
 
 			self.denoise_grax_cb = QCheckBox("GraXpert Denoise")
+			self.denoise_grax_cb.setFixedWidth(185)
 			self.denoise_grax_strength = QLineEdit("0.5")
 			self.denoise_grax_strength.setFixedWidth(40)
 			self.denoise_grax_strength.setEnabled(False)
 			self.denoise_grax_cb.toggled.connect(self.denoise_grax_strength.setEnabled)
-			denoise_grax_layout = QHBoxLayout()
-			denoise_grax_layout.setSpacing(10)
-			denoise_grax_layout.addWidget(create_aligned_label("Strength"))
-			denoise_grax_layout.addWidget(self.denoise_grax_strength)
-			denoise_grax_layout.addStretch()
-			add_aligned_row(denoise_form, self.denoise_grax_cb, denoise_grax_layout)
+
+			denoise_divider = QFrame()
+			denoise_divider.setFixedWidth(2)
+			denoise_divider.setStyleSheet("background-color: #777;")
+
+			denoise_syqon_layout = QHBoxLayout()
+			denoise_syqon_layout.setSpacing(0)
+			denoise_syqon_layout.addWidget(create_aligned_label("Strength"))
+			denoise_syqon_layout.addSpacing(10)
+			denoise_syqon_layout.addWidget(self.denoise_syqon_strength)
+			denoise_syqon_layout.addSpacing(71)
+			denoise_syqon_layout.addWidget(denoise_divider)
+			denoise_syqon_layout.addSpacing(72)
+			denoise_syqon_layout.addWidget(self.denoise_grax_cb)
+			denoise_syqon_layout.addSpacing(10)
+			denoise_syqon_layout.addWidget(create_aligned_label("Strength"))
+			denoise_syqon_layout.addSpacing(10)
+			denoise_syqon_layout.addWidget(self.denoise_grax_strength)
+			denoise_syqon_layout.addStretch()
+			add_aligned_row(denoise_form, self.denoise_syqon_cb, denoise_syqon_layout)
 			scroll_layout.addWidget(denoise_group)
 
 			# --- 4. Finalization Group ---
@@ -787,9 +778,7 @@ def run_gui():
 			self.stretch_hdr_amount = QLineEdit("0.15")
 			self.stretch_hdr_knee = QLineEdit("0.75")
 			self.stretch_boost_amount = QLineEdit("0.2")
-			self.stretch_hdr_amount.setFixedWidth(80)
-			self.stretch_hdr_amount.setEnabled(False)
-			for w in [self.stretch_hdr_knee, self.stretch_boost_amount]:
+			for w in [self.stretch_hdr_amount, self.stretch_hdr_knee, self.stretch_boost_amount]:
 				w.setFixedWidth(40)
 				w.setEnabled(False)
 			self.stretch_cb.toggled.connect(self.stretch_hdr_amount.setEnabled)
@@ -819,9 +808,24 @@ def run_gui():
 			main_layout.addWidget(self.button_box)
 
 			# Initial UI updates
-			self.update_sharpen_ssa_options(self.sharpen_ssa_mode.currentText())
+			self.update_sharpen_ssa_options()
+			self.update_denoise_dsa_options()
 		
-		def update_sharpen_ssa_options(self, mode):
+		def update_sharpen_ssa_options(self, *_):
+			enabled = self.sharpen_ssa_cb.isChecked()
+			self.sharpen_ssa_aimodel.setEnabled(enabled)
+			if not enabled:
+				self.sharpen_ssa_mode.setEnabled(False)
+				self.sharpen_ssa_stellar_amount.setEnabled(False)
+				self.sharpen_ssa_non_stellar_amount.setEnabled(False)
+				return
+			if self.sharpen_ssa_aimodel.currentText() == 'AI5':
+				self.sharpen_ssa_mode.setEnabled(False)
+				self.sharpen_ssa_stellar_amount.setEnabled(True)
+				self.sharpen_ssa_non_stellar_amount.setEnabled(True)
+				return
+			self.sharpen_ssa_mode.setEnabled(True)
+			mode = self.sharpen_ssa_mode.currentText()
 			if mode == 'Both':
 				self.sharpen_ssa_stellar_amount.setEnabled(True)
 				self.sharpen_ssa_non_stellar_amount.setEnabled(True)
@@ -832,6 +836,13 @@ def run_gui():
 				self.sharpen_ssa_stellar_amount.setEnabled(False)
 				self.sharpen_ssa_non_stellar_amount.setEnabled(True)
 
+		def update_denoise_dsa_options(self, *_):
+			enabled = self.denoise_dsa_cb.isChecked()
+			self.denoise_dsa_aimodel.setEnabled(enabled)
+			self.denoise_dsa_luma_amount.setEnabled(enabled)
+			self.denoise_dsa_color_amount.setEnabled(enabled)
+			self.denoise_dsa_mode.setEnabled(enabled and self.denoise_dsa_aimodel.currentText() == 'AI4')
+
 		def on_spcc_toggled(self, checked):
 			self.spcc_sensor.setEnabled(checked)
 			self.osc_cb.setEnabled(checked)
@@ -840,12 +851,18 @@ def run_gui():
 			self.spcc_filter3.setEnabled(checked)
 			if checked:
 				self.spcc_sensor.clear()
-				oscsensors, monosensors, oscfilters, redfilters, bluefilters, greenfilters  = get_sensors_filters()
+				self.spcc_filter1.clear()
+				self.spcc_filter2.clear()
+				self.spcc_filter3.clear()
+				try:
+					oscsensors, monosensors, oscfilters, redfilters, bluefilters, greenfilters = get_sensors_filters()
+				except Exception as e:
+					QMessageBox.warning(self, "SPCC Error", f"Failed to load SPCC sensors/filters from Siril:\n{e}")
+					self.spcc_cb.setChecked(False)
+					return
 				if self.osc_cb.isChecked():
 					self.spcc_sensor.addItems(oscsensors)
 					self.spcc_filter1.addItems(oscfilters)
-					self.spcc_filter2.clear()
-					self.spcc_filter3.clear()					
 				else:
 					self.spcc_sensor.addItems(monosensors)
 					self.spcc_filter1.addItems(redfilters)
@@ -860,18 +877,18 @@ def run_gui():
 				"bkg": self.bkg_smooth.text() if self.bkg_cb.isChecked() else None,
 				"bkgGraX": self.bkg_grax_smooth.text() if self.bkg_grax_cb.isChecked() else None,
 				"denoise": self.denoise_cb.isChecked(),
-				"denoiseSA": [self.denoise_dsa_mode.currentText(), self.denoise_dsa_luma_amount.text(), self.denoise_dsa_color_amount.text()] if self.denoise_dsa_cb.isChecked() else None,
+				"denoiseSA": [self.denoise_dsa_aimodel.currentText(), self.denoise_dsa_luma_amount.text(), self.denoise_dsa_color_amount.text(), self.denoise_dsa_mode.currentText()] if self.denoise_dsa_cb.isChecked() else None,
 				"denoiseGraX": self.denoise_grax_strength.text() if self.denoise_grax_cb.isChecked() else None,
 				"denoisesyqon": self.denoise_syqon_strength.text() if self.denoise_syqon_cb.isChecked() else None,
 				"multiprocess": self.multiprocess_cb.isChecked(),
 				"sharpen": self.sharpen_cb.isChecked(),
 				"sharpenGraX": [self.sharpen_grax_mode.currentText(), self.sharpen_grax_strength.text()] if self.sharpen_grax_cb.isChecked() else None,
-				"sharpenSA": [self.sharpen_ssa_mode.currentText(), self.sharpen_ssa_stellar_amount.text(), self.sharpen_ssa_non_stellar_amount.text()] if self.sharpen_ssa_cb.isChecked() else None,
+				"sharpenSA": [self.sharpen_ssa_aimodel.currentText(), self.sharpen_ssa_stellar_amount.text(), self.sharpen_ssa_non_stellar_amount.text(), self.sharpen_ssa_mode.currentText()] if self.sharpen_ssa_cb.isChecked() else None,
 				"sharpenSyQon": [self.sharpen_syqon_star_strength.text(), self.sharpen_syqon_nebula_strength.text()] if self.sharpen_syqon_cb.isChecked() else None,				
 				"spcc": [self.spcc_sensor.currentText(), self.spcc_filter1.currentText(), self.spcc_filter2.currentText(), self.spcc_filter3.currentText(), 
 						 'OSC' if self.osc_cb.isChecked() else 'mono'] if self.spcc_cb.isChecked() else None,
-				"starless": [self.tilesize.text(), self.overlap.text(), self.combine_factor.text()] if self.starless_cb.isChecked() else None,
-				"starnet": [self.scale_factor.text(), self.stride.text(), self.combine_factor.text()] if self.starnet_cb.isChecked() else None,
+				"starless": [self.tilesize.text(), self.overlap.text(), self.starless_combine_factor.text()] if self.starless_cb.isChecked() else None,
+				"starnet": [self.scale_factor.text(), self.stride.text(), self.starnet_combine_factor.text()] if self.starnet_cb.isChecked() else None,
 				"autostretch": self.autostretch_cb.isChecked(),				
 				"statstretch": [self.stretch_hdr_amount.text(), self.stretch_hdr_knee.text(), self.stretch_boost_amount.text()] if self.stretch_cb.isChecked() else None,
 			}
@@ -937,7 +954,11 @@ def run_gui():
 		if values["denoise"]:
 			cli_args.append("-ds")
 		if values["denoiseSA"]:
-			cli_args.extend(["-dsa", values["denoiseSA"][0], values["denoiseSA"][1], values["denoiseSA"][2]])
+			ai_model, luma, color, mode = values["denoiseSA"]
+			if ai_model == "AI5":
+				cli_args.extend(["-dsa", ai_model, luma, color])
+			else:
+				cli_args.extend(["-dsa", ai_model, luma, color, mode])
 		if values["denoiseGraX"]:
 			cli_args.extend(["-dg", values["denoiseGraX"]])
 		if values["denoisesyqon"]:
@@ -945,7 +966,15 @@ def run_gui():
 		if values["sharpen"]:
 			cli_args.append("-s")
 		if values["sharpenSA"]:
-			cli_args.extend(["-ssa", values["sharpenSA"][0], values["sharpenSA"][1], values["sharpenSA"][2]])		
+			ai_model, stellar, non_stellar, mode = values["sharpenSA"]
+			if ai_model == "AI5":
+				cli_args.extend(["-ssa", ai_model, stellar, non_stellar])
+			elif mode == "Non-Stellar Only":
+				cli_args.extend(["-ssa", ai_model, "0", non_stellar, mode])
+			elif mode == "Stellar Only":
+				cli_args.extend(["-ssa", ai_model, stellar, "0", mode])
+			else:
+				cli_args.extend(["-ssa", ai_model, stellar, non_stellar, mode])		
 		if values["sharpenGraX"]:
 			cli_args.extend(["-sg", values["sharpenGraX"][0], values["sharpenGraX"][1]])
 		if values["sharpenSyQon"]:
@@ -967,21 +996,22 @@ def run_gui():
 			cli_args.append("-m")
 
 		print(*cli_args)
-		main_logic(cli_args)
-
-		msg_box = QMessageBox()
-		msg_box.setIcon(QMessageBox.Icon.Information)
-		msg_box.setText("Processing finished.")
-		msg_box.setWindowTitle("Success")
-		msg_box.exec()
+		if main_logic(cli_args):
+			msg_box = QMessageBox()
+			msg_box.setIcon(QMessageBox.Icon.Information)
+			msg_box.setText("Processing finished.")
+			msg_box.setWindowTitle("Success")
+			msg_box.exec()
 
 # ==============================================================================	
 # Main execution
 # ==============================================================================	
 
+def _require_args(flag, values, expected_len):
+	if len(values) != expected_len:
+		raise ValueError(f"{flag} requires {expected_len} argument(s), got {len(values)}")
+
 def main_logic(argv):
-	global args, npoints, crop, crop_value, polydegree, rbfsmooth, smooth, bkgGraX, denoiseGraX, denoise_SyQon_strength, denoiseSA_mode, denoiseSA_luma_amount, denoiseSA_color_amount, sharpenGraX_mode, sharpenGraX_strength, sharpenSA_mode, sharpenSA_stellar_amount, sharpenSA_non_stellar_amount, sharpenSyQon_star, sharpenSyQon_nebula, autostretch, starnet, starless, stretch_hdr_amount, stretch_hdr_knee, stretch_boost_amount, spcc_sensor, spcc_oscfilter, spcc_rfilter, spcc_gfilter, spcc_bfilter, Type, sensors, osc_sensors, mono_sensors, scale, smoothness, protect_threshold, protect_amount, downsample
-	
 	parser = argparse.ArgumentParser()
 	parser.add_argument("-ab","--abe", nargs='+', action='append', help="AutoBGE, provide npoints, polydegree and rbfsmooth")
 	parser.add_argument("-ag","--agr", nargs='+', action='append', help="AutoGradientRemoval, provide scale, smoothness, protect_threshold, protect_amount and downsample")
@@ -992,155 +1022,169 @@ def main_logic(argv):
 	parser.add_argument("-cc","--spcc", nargs='+', help="spcc color calibration, provide sensor and filter(s) OSC or R, G & B, using quotes")
 	parser.add_argument("-d","--workdir", nargs='+', help="set working directory")
 	parser.add_argument("-dg","--denoiseGraX", nargs='+', action='append', help="denoise using GraXpert-AI, provide strength 0.0-1.0")
-	parser.add_argument("-dsa","--denoiseSA", nargs='+', action='append' ,help="run SASpro CC denoise, provide mode (full or luminance), luminance denoise strength (0.0-1.0) and color denoise strength (0.0-1.0)")
-	parser.add_argument("-dsy","--denoiseSyQon", nargs='+', action='append' ,help="run Prism denoise, provide strength (0.0-100)")	
 	parser.add_argument("-ds","--denoise", help="run denoise" ,action="store_true")
+	parser.add_argument("-dsa","--denoiseSA", nargs='+', action='append' ,help="run SASpro CC denoise, provide AI model AI#, luminance denoise strength (0.0-1.0), color denoise strength (0.0-1.0) and mode (full or luminance) AI4 only")
+	parser.add_argument("-dsy","--denoiseSyQon", nargs='+', action='append' ,help="run Prism denoise, provide strength (0.0-100)")	
 	parser.add_argument("-m","--multiprocess", help="saves processed images in unique Processed_N directory" ,action="store_true")	
-	parser.add_argument("-nsy","--starless", nargs='+', help="Runs syqon starless to starless & starmask, provide tile-size and overlap")
+	parser.add_argument("-nsy","--starless", nargs='+', help="Runs syqon starless to starless & starmask, provide tile-size, overlap and star combine factor (0-1)")
 	parser.add_argument("-s","--sharpen", help="sharpen (deconvolution)" ,action="store_true")
 	parser.add_argument("-sg","--sharpenGraX", nargs='+', action='append', help="sharpen (deconvolution) using GraXpert-AI, provide mode (both, object, stellar) and strength 0.0-1.0")
-	parser.add_argument("-ssy","--sharpenSyQon", nargs='+', action='append', help="sharpen (deconvolution) using SyQon Parallax, provide star sharpen (0-5) and nebula sharpen (0-2) levels")	
 	parser.add_argument("-sn","--starnet", nargs=3, help="create starless & starmask, sharpen and/or denoise run on starless, then recombines. Provide scale factor (1 or 2), stride value (default 256) and star combine factor (0-1)", type = float)
-	parser.add_argument("-ssa","--sharpenSA", nargs='+', action='append' ,help="run SASpro CC sharpen, provide mode (Stellar Only,Non-Stellar Only,Both), Stellar_amount and/or Non_stellar_amount")
 	parser.add_argument("-ss","--statstretch", nargs='+', action='append', help="statistical stretch, provide HDR amount, HDR knee and boost amount")
+	parser.add_argument("-ssa","--sharpenSA", nargs='+', action='append' ,help="run SASpro CC sharpen, provide AI model AI#, Stellar_amount and/or Non_stellar_amount and mode (Stellar Only,Non-Stellar Only,Both) AI4 only")	
+	parser.add_argument("-ssy","--sharpenSyQon", nargs='+', action='append', help="sharpen (deconvolution) using SyQon Parallax, provide star sharpen (0-5) and nebula sharpen (0-2) levels")	
 	parser.add_argument("-v","--version", help="print the version and exit",action="store_true")
 	args = parser.parse_args(argv)
 
 	if args.version:
 		print('version ' + VERSION)
-		sys.exit(1)
-	
+		sys.exit(0)
+
+	original_images.clear()
+	processed_images.clear()
+	connected = False
+
 	try:
 		siril.connect()
-		siril.cmd("requires", "1.3.6")	
+		connected = True
+		siril.cmd("requires", "1.3.6")
 		siril.log("Running processing")
-		workdir = args.workdir[0] if args.workdir else os.getcwd()	
-		siril.cmd("cd",f'"{workdir}"')
+		workdir = args.workdir[0] if args.workdir else os.getcwd()
+		siril.cmd("cd", f'"{workdir}"')
 		siril.cmd("set32bits")
 		siril.cmd("setext", "fit")
 
 		os.chdir(workdir)
 		for image in os.listdir():
-			if image.endswith(('.fits', '.fit', '.fts', '.fz')):
-				original_images.append(f"{image}")
+			if image.endswith(FITS_EXTENSIONS):
+				original_images.append(image)
 
 		if args.crop:
-			crop(workdir)
-		
+			crop(workdir, args.crop)
+
 		if args.spcc:
-			spcc_sensor = (args.spcc[0])
-			if (len (args.spcc)) == 2:
-				Type = 'OSC'
-				spcc_oscfilter = (args.spcc[1])
-			elif (len (args.spcc)) == 4:
-				Type = 'mono'
-				spcc_rfilter = (args.spcc[1])
-				spcc_gfilter = (args.spcc[2])				
-				spcc_bfilter = (args.spcc[3])				
+			spcc_sensor = args.spcc[0]
+			if len(args.spcc) == 2:
+				spcc(workdir, 'OSC', spcc_sensor, oscfilter=args.spcc[1])
+			elif len(args.spcc) == 4:
+				spcc(workdir, 'mono', spcc_sensor, rfilter=args.spcc[1], gfilter=args.spcc[2], bfilter=args.spcc[3])
 			else:
-				print("spcc needs 2 args for OSC or 4 args for mono")
-				sys.exit(1)
-			spcc(workdir)			
-			
+				raise ValueError("spcc needs 2 args for OSC or 4 args for mono")
+
 		if args.abe:
 			for n in args.abe:
-				npoints = (n[0])
-				polydegree = (n[1])
-				rbfsmooth = (n[2])
-				abe(workdir)
+				_require_args("--abe", n, 3)
+				abe(workdir, n[0], n[1], n[2])
 
 		if args.agr:
 			for n in args.agr:
-				scale = (n[0])
-				smoothness = (n[1])
-				protect_threshold = (n[2])
-				protect_amount  = (n[3])
-				downsample = (n[4])										
-				agr(workdir)
-				
+				_require_args("--agr", n, 5)
+				agr(workdir, n[0], n[1], n[2], n[3], n[4])
+
 		if args.bkg:
 			for n in args.bkg:
-				smooth = (n[0])			
-				bkg(workdir)
+				_require_args("--bkg", n, 1)
+				bkg(workdir, n[0])
 
 		if args.bkgGraX:
 			for n in args.bkgGraX:
-				bkgGraX = (n[0])
-				bkg_GraX(workdir)
+				_require_args("--bkgGraX", n, 1)
+				bkg_GraX(workdir, n[0])
 
 		if args.sharpen:
 			sharpen(workdir)
 
 		if args.sharpenGraX:
 			for n in args.sharpenGraX:
-				sharpenGraX_mode = (n[0])
-				sharpenGraX_strength = (n[1])
-				sharpen_GraX(workdir)
+				_require_args("--sharpenGraX", n, 2)
+				sharpen_GraX(workdir, n[0], n[1])
 
 		if args.sharpenSyQon:
 			for n in args.sharpenSyQon:
-				sharpenSyQon_star = (n[0])
-				sharpenSyQon_nebula = (n[1])
-				sharpenSyQon(workdir)
+				_require_args("--sharpenSyQon", n, 2)
+				sharpenSyQon(workdir, n[0], n[1])
 
 		if args.sharpenSA:
-			for n in args.sharpenSA:			
-				sharpenSA_mode = (n[0])
-				if (n[0]) == 'Both':
-					sharpenSA_stellar_amount = (n[1])
-					sharpenSA_non_stellar_amount = (n[2])	
-				elif (n[0]) == 'Non-Stellar Only':
-					sharpenSA_non_stellar_amount = (n[1])	
-					sharpenSA_stellar_amount = '0'
-				elif (n[0]) == 'Stellar Only':
-					sharpenSA_stellar_amount = (n[1])			
-					sharpenSA_non_stellar_amount = '0'	
+			for n in args.sharpenSA:
+				if not n:
+					raise ValueError("--sharpenSA requires arguments")
+				ai_model = n[0]
+				if ai_model == 'AI4':
+					if len(n) == 3 and n[2] in ('Stellar Only', 'Non-Stellar Only'):
+						mode = n[2]
+						stellar_amount = n[1] if mode == 'Stellar Only' else '0'
+						non_stellar_amount = n[1] if mode == 'Non-Stellar Only' else '0'
+					elif len(n) == 4:
+						mode = n[3]
+						if mode == 'Both':
+							stellar_amount, non_stellar_amount = n[1], n[2]
+						elif mode == 'Non-Stellar Only':
+							stellar_amount, non_stellar_amount = '0', n[2]
+						elif mode == 'Stellar Only':
+							stellar_amount, non_stellar_amount = n[1], '0'
+						else:
+							raise ValueError("Mode needs to be either Both, Stellar Only or Non-Stellar Only")
+					else:
+						raise ValueError("--sharpenSA with AI4 requires 4 arguments: AI4 <stellar> <non_stellar> <mode>")
+				elif ai_model == 'AI5':
+					_require_args("--sharpenSA AI5", n, 3)
+					stellar_amount, non_stellar_amount = n[1], n[2]
+					mode = 'Both'
 				else:
-					print('Mode needs to be either Both, Stellar Only or Non-Stellar Only')
-					sys.exit(1)
-				sharpen_SA(workdir)
-				
+					raise ValueError("AI model AI4 or AI5 needed")
+				sharpen_SA(workdir, ai_model, mode, stellar_amount, non_stellar_amount)
+
 		if args.denoise:
 			denoise(workdir)
 
 		if args.denoiseSA:
 			for n in args.denoiseSA:
-				denoiseSA_mode = (n[0])
-				denoiseSA_luma_amount = (n[1])
-				denoiseSA_color_amount = (n[2])
-				denoise_SA(workdir)
+				if not n:
+					raise ValueError("--denoiseSA requires arguments")
+				ai_model = n[0]
+				if ai_model == 'AI4':
+					_require_args("--denoiseSA AI4", n, 4)
+					luma_amount, color_amount, mode = n[1], n[2], n[3]
+				elif ai_model == 'AI5':
+					_require_args("--denoiseSA AI5", n, 3)
+					luma_amount, color_amount, mode = n[1], n[2], 'full'
+				else:
+					raise ValueError("AI model AI4 or AI5 needed")
+				denoise_SA(workdir, ai_model, mode, luma_amount, color_amount)
 
 		if args.denoiseGraX:
 			for n in args.denoiseGraX:
-				denoiseGraX = (n[0])
-				denoise_GraX(workdir)
+				_require_args("--denoiseGraX", n, 1)
+				denoise_GraX(workdir, n[0])
 
 		if args.denoiseSyQon:
 			for n in args.denoiseSyQon:
-				denoise_SyQon_strength = (n[0])
-				denoise_SyQon(workdir)
+				_require_args("--denoiseSyQon", n, 1)
+				denoise_SyQon(workdir, n[0])
 
 		if args.starnet:
-			starnet(workdir)
+			starnet(workdir, args.starnet[0], args.starnet[1])
 
 		if args.starless:
-			starless(workdir)
+			_require_args("--starless", args.starless, 3)
+			starless(workdir, args.starless[0], args.starless[1])
 
 		if args.starnet or args.starless:
-			pixelmath(workdir)
+			combine_factor = args.starnet[2] if args.starnet is not None else args.starless[2]
+			pixelmath(workdir, combine_factor)
 
 		if args.autostretch:
 			autostretch(workdir)
-		
+
 		if args.statstretch:
 			for n in args.statstretch:
-				stretch_hdr_amount = (n[0])
-				stretch_hdr_knee = (n[1])
-				stretch_boost_amount = (n[2])
-				statstretch(workdir)
-				
+				_require_args("--statstretch", n, 3)
+				statstretch(workdir, n[0], n[1], n[2])
+
 		if args.multiprocess:
 			multiprocess(workdir)
+
+		return True
 
 	except Exception as e:
 		print("\n**** ERROR *** " + str(e) + "\n")
@@ -1151,6 +1195,10 @@ def main_logic(argv):
 			msg_box.setInformativeText(str(e))
 			msg_box.setWindowTitle("Error")
 			msg_box.exec()
+		return False
+	finally:
+		if connected:
+			siril.disconnect()
 			
 if __name__ == '__main__':
 	siril = s.SirilInterface()
@@ -1158,4 +1206,5 @@ if __name__ == '__main__':
 	if len(sys.argv) == 1:
 		run_gui()
 	else:
-		main_logic(sys.argv[1:])
+		if not main_logic(sys.argv[1:]):
+			sys.exit(1)
