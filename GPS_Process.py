@@ -36,6 +36,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 0.2.8   Removes CosmicClarity denoise and sharpen, adds AutoGradientRemoval
 0.2.9   Add SyQon starless, sharpen and denoise. Removes synthstar
 0.3.0 	Add support for SAS CC AI4/AI5, plus code clean up
+0.3.1	Add SAS CC Darkstar
 """
 
 import sys
@@ -46,7 +47,7 @@ import sirilpy as s
 import argparse
 import re
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 
 # PyQt6 for GUI
 try:
@@ -151,10 +152,6 @@ def _run_saspro_cc(workdir, progress_label, build_cc_args):
 			raise RuntimeError(f"SetiAstro CC {progress_label} failed on {image} with exit code {returncode}")
 		processed_images.append(image)
 
-# ==============================================================================
-# Prototype sirilpy processing script
-# ==============================================================================
-
 def abe(workdir, npoints, polydegree, rbfsmooth):
 	for image in get_pending_images(workdir):
 		siril.log("Starting background extraction on " + image)
@@ -216,6 +213,23 @@ def crop(workdir, crop_values):
 			newimage = f"{os.path.splitext(image)[0]}_c{c}"
 			siril.cmd("save", newimage)
 		processed_images.append(image)
+
+def darkstar(workdir, ai_model):
+	def build_args(image):
+		from astropy.io import fits
+		with fits.open(image) as hdu:
+		    value = hdu[0].header.get("ROWORDER")
+		if value == 'TOP-DOWN':
+			order = 'top-down'
+		else: 
+			order = 'bottom-up'
+		newimage = f"{os.path.splitext(image)[0]}_less.fit"
+		return [
+			"cc", "darkstar", "--gpu", "--star-removal-mode", "unscreen", 
+			"--show-extracted-stars", "--row-order", order, 
+			"--ai-version", ai_model, "-i", image, "-o", newimage
+		]
+	_run_saspro_cc(workdir, "Darkstar", build_args)		
 
 def denoise(workdir):
 	for image in get_pending_images(workdir):
@@ -293,9 +307,12 @@ def pixelmath(workdir, combine_factor):
 	for entry in os.listdir():
 		if not entry.endswith(FITS_EXTENSIONS):
 			continue
-		if entry.startswith(("starnetmask", "starmask")):
+#		if "mask" in entry:
+		elif "mask" in entry or "_star" in entry:
+#		if entry.startswith(("starnetmask", "starmask")):
 			stars = entry
-		elif entry.startswith("starless"):
+#		elif entry.startswith("starless"):
+		elif "less" in entry:
 			less = entry
 	if stars is None or less is None:
 		raise FileNotFoundError(f"Could not find both starless and starmask FITS files in {workdir}")
@@ -448,6 +465,25 @@ def run_gui():
 			crop_layout.addWidget(self.crop_value)
 			crop_layout.addStretch()
 			add_aligned_row(basic_form, self.crop_cb, crop_layout)
+
+			self.darkstar_cb = QCheckBox("Darkstar")
+			self.darkstar_aimodel = QComboBox()
+			self.darkstar_aimodel.addItems(['AI4', 'AI5'])
+			self.darkstar_aimodel.setFixedWidth(80)
+			self.darkstar_aimodel.setEnabled(False)
+			self.darkstar_combine_factor = QLineEdit("0.5")
+			self.darkstar_combine_factor.setFixedWidth(40)
+			self.darkstar_combine_factor.setEnabled(False)
+			self.darkstar_cb.toggled.connect(self.darkstar_aimodel.setEnabled)
+			self.darkstar_cb.toggled.connect(self.darkstar_combine_factor.setEnabled)
+			darkstar_layout = QHBoxLayout()
+			darkstar_layout.setSpacing(10)
+			darkstar_layout.addWidget(create_aligned_label("AI Model"))
+			darkstar_layout.addWidget(self.darkstar_aimodel)
+			darkstar_layout.addWidget(create_aligned_label("Star Factor"))
+			darkstar_layout.addWidget(self.darkstar_combine_factor)
+			darkstar_layout.addStretch()
+			add_aligned_row(basic_form, self.darkstar_cb, darkstar_layout)
 
 			self.starless_cb = QCheckBox("Starless")
 			self.tilesize = QLineEdit("512")
@@ -876,6 +912,7 @@ def run_gui():
 				"agr": [self.agr_scale.text(), self.agr_smoothness.text(), self.agr_protect_threshold.text(), self.agr_protect_amount.text(), self.agr_downsample.text()] if self.agr_cb.isChecked() else None,				
 				"bkg": self.bkg_smooth.text() if self.bkg_cb.isChecked() else None,
 				"bkgGraX": self.bkg_grax_smooth.text() if self.bkg_grax_cb.isChecked() else None,
+				"darkstar": [self.darkstar_aimodel.currentText(), self.darkstar_combine_factor.text()] if self.darkstar_cb.isChecked() else None,
 				"denoise": self.denoise_cb.isChecked(),
 				"denoiseSA": [self.denoise_dsa_aimodel.currentText(), self.denoise_dsa_luma_amount.text(), self.denoise_dsa_color_amount.text(), self.denoise_dsa_mode.currentText()] if self.denoise_dsa_cb.isChecked() else None,
 				"denoiseGraX": self.denoise_grax_strength.text() if self.denoise_grax_cb.isChecked() else None,
@@ -979,6 +1016,8 @@ def run_gui():
 			cli_args.extend(["-sg", values["sharpenGraX"][0], values["sharpenGraX"][1]])
 		if values["sharpenSyQon"]:
 			cli_args.extend(["-ssy", values["sharpenSyQon"][0], values["sharpenSyQon"][1]])
+		if values["darkstar"]:
+			cli_args.extend(["-dk", values["darkstar"][0], values["darkstar"][1]])
 		if values["starless"]:
 			cli_args.extend(["-nsy", values["starless"][0], values["starless"][1], values["starless"][2]])
 		if values["starnet"]:
@@ -1022,6 +1061,7 @@ def main_logic(argv):
 	parser.add_argument("-cc","--spcc", nargs='+', help="spcc color calibration, provide sensor and filter(s) OSC or R, G & B, using quotes")
 	parser.add_argument("-d","--workdir", nargs='+', help="set working directory")
 	parser.add_argument("-dg","--denoiseGraX", nargs='+', action='append', help="denoise using GraXpert-AI, provide strength 0.0-1.0")
+	parser.add_argument("-dk","--darkstar", nargs='+',action='append', help="denoise using GraXpert-AI, provide AI model AI# and star combine factor (0-1)")
 	parser.add_argument("-ds","--denoise", help="run denoise" ,action="store_true")
 	parser.add_argument("-dsa","--denoiseSA", nargs='+', action='append' ,help="run SASpro CC denoise, provide AI model AI#, luminance denoise strength (0.0-1.0), color denoise strength (0.0-1.0) and mode (full or luminance) AI4 only")
 	parser.add_argument("-dsy","--denoiseSyQon", nargs='+', action='append' ,help="run Prism denoise, provide strength (0.0-100)")	
@@ -1169,8 +1209,18 @@ def main_logic(argv):
 			_require_args("--starless", args.starless, 3)
 			starless(workdir, args.starless[0], args.starless[1])
 
-		if args.starnet or args.starless:
-			combine_factor = args.starnet[2] if args.starnet is not None else args.starless[2]
+		if args.darkstar:
+			for n in args.darkstar:
+				_require_args("--darkstar", n, 2)
+				darkstar(workdir, n[0])
+			
+		if args.starnet or args.starless or args.darkstar:
+			if args.starnet:
+				combine_factor = args.starnet[2]
+			elif args.starless:
+				combine_factor = args.starless[2]
+			else:
+				combine_factor = args.darkstar[-1][1]
 			pixelmath(workdir, combine_factor)
 
 		if args.autostretch:

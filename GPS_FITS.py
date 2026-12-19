@@ -17,11 +17,11 @@ Version history
 """
 
 import sys
-import os
 import argparse
 import io
 import json
 import shutil
+import concurrent.futures
 from pathlib import Path
 from datetime import datetime, timezone
 
@@ -140,52 +140,55 @@ def open_fits(filepath, mode="readonly"):
     return fits.open(filepath, mode=mode, memmap=False)
 
 
+def resolve_hdu(hdul, hdu):
+    """Resolve an HDU index with default 1 and fallback to HDU 0.
+
+    Defaults to HDU 1 (where Siril reads .fits.fz metadata). Falls back to
+    HDU 0 if HDU 1 does not exist or the resolved index is out of range.
+    Negative indices count from the end.
+    """
+    if hdu is None:
+        hdu = 1
+    idx = hdu if hdu >= 0 else len(hdul) + hdu
+    if idx < 0 or idx >= len(hdul):
+        idx = 0
+    return idx
+
+
 def read_header(filepath, hdu=None, json_out=False, keyword=None):
-    """Print header information for a FITS file (all HDUs unless --hdu given)."""
+    """Print header information for a FITS file (defaults to HDU 1)."""
     with open_fits(filepath, "readonly") as hdul:
-        if hdu is not None:
-            idxs = [hdu if hdu >= 0 else len(hdul) + hdu]
-        else:
-            idxs = range(len(hdul))
-
-        for idx in idxs:
-            if idx < 0 or idx >= len(hdul):
-                print(f"Error: HDU {hdu} out of range (file has {len(hdul)} HDUs)", file=sys.stderr)
-                return 1
-            header = hdul[idx].header
-
-            if keyword:
-                key = keyword.upper()
-                if key in header:
-                    print(f"HDU {idx} {key} = {header[key]}")
-                    return 0
-                continue
-
-            if json_out:
-                records = []
-                for card in header.cards:
-                    records.append({
-                        "keyword": card.keyword,
-                        "value": card.value,
-                        "comment": card.comment,
-                    })
-                print(json.dumps({"file": str(filepath), "hdu": idx, "header": records}, indent=2))
-                continue
-
-            print(f"File: {filepath}")
-            print(f"HDU {idx}: {hdul[idx].name} (ver {hdul[idx].ver}, level {hdul[idx].level})")
-            print(f"Cards: {len(header)}")
-            print("-" * 72)
-            for card in header.cards:
-                value = card.value
-                if isinstance(value, float):
-                    value = f"{value:.6g}"
-                print(f"{card.keyword:<8} = {value!r}  {card.comment}")
-            print()
+        idx = resolve_hdu(hdul, hdu)
+        header = hdul[idx].header
 
         if keyword:
-            print(f"Keyword '{keyword}' not found in any HDU", file=sys.stderr)
+            key = keyword.upper()
+            if key in header:
+                print(f"HDU {idx} {key} = {header[key]}")
+                return 0
+            print(f"Keyword '{keyword}' not found in HDU {idx}", file=sys.stderr)
             return 1
+
+        if json_out:
+            records = []
+            for card in header.cards:
+                records.append({
+                    "keyword": card.keyword,
+                    "value": card.value,
+                    "comment": card.comment,
+                })
+            print(json.dumps({"file": str(filepath), "hdu": idx, "header": records}, indent=2))
+            return 0
+
+        print(f"File: {filepath}")
+        print(f"HDU {idx}: {hdul[idx].name} (ver {hdul[idx].ver}, level {hdul[idx].level})")
+        print(f"Cards: {len(header)}")
+        print("-" * 72)
+        for card in header.cards:
+            value = card.value
+            if isinstance(value, float):
+                value = f"{value:.6g}"
+            print(f"{card.keyword:<8} = {value!r}  {card.comment}")
     return 0
 
 
@@ -198,29 +201,26 @@ def list_hdus(filepath):
     return 0
 
 
-def write_header(filepath, hdu=0, output=None, backup=False, sets=None,
-                 deletes=None, histories=None, add_comment=False):
-    """Set/delete/add keywords and write the result to a FITS file."""
-    path = Path(filepath)
-    if output:
-        out_path = Path(output)
-    else:
-        out_path = path
+def write_header(filepath, hdu=None, backup=False, sets=None,
+                 deletes=None, histories=None):
+    """Set/delete/add keywords and write the result to a FITS file.
 
-    if backup and out_path == path:
+    Defaults to HDU 1 (where Siril reads .fits.fz metadata), falling back to
+    HDU 0 if HDU 1 does not exist. Use --hdu N to target a single HDU.
+    """
+    path = Path(filepath)
+
+    if backup:
         bak_path = path.with_suffix(path.suffix + ".bak")
         if bak_path.exists():
             bak_path.unlink()
         shutil.copy2(path, bak_path)
         print(f"Backup: {bak_path}")
 
+    out_path = path
+
     with open_fits(filepath, "update") as hdul:
-        if hdu is None:
-            hdu = 0
-        idx = hdu if hdu >= 0 else len(hdul) + hdu
-        if idx < 0 or idx >= len(hdul):
-            print(f"Error: HDU {hdu} out of range (file has {len(hdul)} HDUs)", file=sys.stderr)
-            return 1
+        idx = resolve_hdu(hdul, hdu)
         header = hdul[idx].header
 
         modified = False
@@ -247,13 +247,25 @@ def write_header(filepath, hdu=0, output=None, backup=False, sets=None,
             print("No header changes requested.")
             return 0
 
-        if out_path == path:
-            hdul.flush()
-            print(f"Written (in-place): {path}")
-        else:
-            hdul.writeto(out_path, overwrite=True)
-            print(f"Written: {out_path}")
+        hdul.flush()
     return 0
+
+
+def _worker_read(args):
+    filepath, hdu, json_out, keyword = args
+    return read_header(filepath, hdu=hdu, json_out=json_out, keyword=keyword)
+
+
+def _worker_write(args):
+    filepath, hdu, backup, sets, deletes, histories = args
+    return write_header(filepath, hdu=hdu, backup=backup,
+                        sets=sets, deletes=deletes, histories=histories)
+
+
+def _worker_list(args):
+    filepath = args
+    print(f"===== {filepath} =====")
+    return list_hdus(filepath)
 
 
 def build_parser():
@@ -261,8 +273,8 @@ def build_parser():
         prog="GPS_FITS.py",
         description="Read and write headers of FITS files. Works standalone and with Siril.",
     )
-    parser.add_argument("file", nargs="?", help="FITS file to operate on (.fits, .fit, .fts, .fz). "
-                        "If omitted, the currently loaded Siril image is used when run via pyscript.")
+    parser.add_argument("file", nargs="?", help="FITS file or directory to operate on (.fits, .fit, .fts, .fz). "
+                        "If omitted, the currently loaded image is used run via siril pyscript.")
     parser.add_argument("--version", action="version", version=f"GPS_FITS.py {VERSION}")
 
     read_mode = parser.add_mutually_exclusive_group()
@@ -270,8 +282,8 @@ def build_parser():
                            help="List all HDUs in the file")
     read_mode.add_argument("-r", "--read", action="store_true",
                            help="Read and display the header (default)")
-    read_mode.add_argument("-k", "--get", metavar="KEY",
-                           help="Print value of a single keyword (read-only)")
+    read_mode.add_argument("-g", "--get", metavar="KEY",
+                            help="Print value of a single keyword (read-only)")
 
     write = parser.add_argument_group("write operations")
     write.add_argument("-s", "--set", metavar="KEY=VALUE", action="append", default=[],
@@ -284,9 +296,8 @@ def build_parser():
                        help="Add a HISTORY entry with the current UTC timestamp")
 
     parser.add_argument("--hdu", type=int, default=None,
-                        help="HDU index to operate on (default: all HDUs for read; HDU 0 for write)")
-    parser.add_argument("-o", "--output", metavar="FILE",
-                        help="Write result to this file instead of in-place")
+                        help="HDU index to operate on (default: HDU 1, where Siril reads .fits.fz "
+                             "metadata; falls back to HDU 0 if HDU 1 does not exist)")
     parser.add_argument("--backup", action="store_true",
                         help="Create a .bak backup when writing in-place")
     parser.add_argument("-j", "--json", action="store_true",
@@ -342,7 +353,6 @@ def main(argv=None):
             return write_header(
                 str(files[0]),
                 hdu=args.hdu,
-                output=args.output,
                 backup=args.backup,
                 sets=sets or None,
                 deletes=args.delete or None,
@@ -356,45 +366,34 @@ def main(argv=None):
         )
 
     # Directory mode: operate on every FITS file found
+    workers = 8
     if args.list_hdus:
-        for f in files:
-            print(f"===== {f} =====")
-            list_hdus(str(f))
-        return 0
+        items = [(str(f),) for f in files]
+        if workers > 1 and len(items) > 1:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
+                results = list(ex.map(_worker_list, items))
+        else:
+            results = [_worker_list(it) for it in items]
+        return 0 if all(r == 0 for r in results) else 1
 
     if write_ops:
-        if args.output:
-            print("Error: --output is not supported with a directory input", file=sys.stderr)
-            return 1
-        rc = 0
-        for f in files:
-            print(f"===== {f} =====")
-            r = write_header(
-                str(f),
-                hdu=args.hdu,
-                output=None,
-                backup=args.backup,
-                sets=sets or None,
-                deletes=args.delete or None,
-                histories=histories or None,
-            )
-            if r != 0:
-                rc = r
-        return rc
+        items = [(str(f), args.hdu, args.backup, sets or None,
+                  args.delete or None, histories or None) for f in files]
+        if workers > 1 and len(items) > 1:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
+                results = list(ex.map(_worker_write, items))
+        else:
+            results = [_worker_write(it) for it in items]
+        return 0 if all(r == 0 for r in results) else 1
 
     # Default: read header for every file
-    rc = 0
-    for f in files:
-        print(f"===== {f} =====")
-        r = read_header(
-            str(f),
-            hdu=args.hdu,
-            json_out=args.json,
-            keyword=args.get,
-        )
-        if r != 0:
-            rc = r
-    return rc
+    items = [(str(f), args.hdu, args.json, args.get) for f in files]
+    if workers > 1 and len(items) > 1:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(_worker_read, items))
+    else:
+        results = [_worker_read(it) for it in items]
+    return 0 if all(r == 0 for r in results) else 1
 
 
 if __name__ == "__main__":
