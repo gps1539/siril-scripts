@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 
 try:
     from astropy.io import fits
+    from astropy.io.fits import CompImageHDU
 except ImportError as exc:  # pragma: no cover - depends on environment
     print(f"Error: astropy is required to read/write FITS headers: {exc}", file=sys.stderr)
     sys.exit(1)
@@ -140,15 +141,15 @@ def open_fits(filepath, mode="readonly"):
     return fits.open(filepath, mode=mode, memmap=False)
 
 
-def resolve_hdu(hdul, hdu):
-    """Resolve an HDU index with default 1 and fallback to HDU 0.
+def resolve_hdu(hdul, hdu=None):
+    """Resolve an HDU index with a smart default.
 
-    Defaults to HDU 1 (where Siril reads .fits.fz metadata). Falls back to
-    HDU 0 if HDU 1 does not exist or the resolved index is out of range.
-    Negative indices count from the end.
+    Defaults to HDU 1 if it is a CompImageHDU, otherwise to HDU 0
+    (PrimaryHDU). Falls back to HDU 0 if HDU 1 does not exist or the
+    resolved index is out of range. Negative indices count from the end.
     """
     if hdu is None:
-        hdu = 1
+        hdu = 1 if len(hdul) > 1 and isinstance(hdul[1], CompImageHDU) else 0
     idx = hdu if hdu >= 0 else len(hdul) + hdu
     if idx < 0 or idx >= len(hdul):
         idx = 0
@@ -156,7 +157,8 @@ def resolve_hdu(hdul, hdu):
 
 
 def read_header(filepath, hdu=None, json_out=False, keyword=None):
-    """Print header information for a FITS file (defaults to HDU 1)."""
+    """Print header information for a FITS file (defaults to PrimaryHDU, or
+    HDU 1 when it is a CompImageHDU)."""
     with open_fits(filepath, "readonly") as hdul:
         idx = resolve_hdu(hdul, hdu)
         header = hdul[idx].header
@@ -205,8 +207,9 @@ def write_header(filepath, hdu=None, backup=False, sets=None,
                  deletes=None, histories=None):
     """Set/delete/add keywords and write the result to a FITS file.
 
-    Defaults to HDU 1 (where Siril reads .fits.fz metadata), falling back to
-    HDU 0 if HDU 1 does not exist. Use --hdu N to target a single HDU.
+    Defaults to PrimaryHDU, or HDU 1 when it is a CompImageHDU (where Siril
+    reads .fits.fz metadata), falling back to HDU 0 if HDU 1 does not exist.
+    Use --hdu N to target a single HDU.
     """
     path = Path(filepath)
 
@@ -296,8 +299,9 @@ def build_parser():
                        help="Add a HISTORY entry with the current UTC timestamp")
 
     parser.add_argument("--hdu", type=int, default=None,
-                        help="HDU index to operate on (default: HDU 1, where Siril reads .fits.fz "
-                             "metadata; falls back to HDU 0 if HDU 1 does not exist)")
+                        help="HDU index to operate on (default: PrimaryHDU, or "
+                             "HDU 1 when it is a CompImageHDU; falls back to HDU 0 "
+                             "if HDU 1 does not exist)")
     parser.add_argument("--backup", action="store_true",
                         help="Create a .bak backup when writing in-place")
     parser.add_argument("-j", "--json", action="store_true",
