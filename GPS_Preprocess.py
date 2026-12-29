@@ -34,6 +34,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
 0.2.4	Run measure after satalite removal
 0.2.5	Try seqplatesolve 3 times
 0.2.6	Compress after satellite removal
+0.2.7	Fix bug where platesolving fails if no calibration
  
 """
 
@@ -48,7 +49,7 @@ import shlex
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-VERSION = "0.2.6"
+VERSION = "0.2.7"
 	
 # PyQt6 for GUI
 try:
@@ -195,14 +196,24 @@ def platesolve(process_dir):
 		focal = (f"-focal={int(siril.get_image_fits_header(return_as='dict')['FOCALLEN'])}")
 	else:
 		focal = (f"-focal={args.platesolve}")		
-	for attempt in range(3):
-		try:
-			siril.cmd(f"seqplatesolve {light_seq} -nocache -catalog=nomad -force -disto=ps_distortion {focal}")
-			break
-		except Exception as e:
-			print(f"platesolving attempt {attempt+1} failed: {e}")
-			if attempt == 2:
-				raise
+	uncompressed_seq = (
+		os.path.exists(os.path.join(process_dir, f"{light_seq}_00001.fit"))
+		and not os.path.exists(os.path.join(process_dir, f"{light_seq}_00001.fit.fz"))
+	)
+	if uncompressed_seq:
+		siril.cmd("setcompress 0")
+	try:
+		for attempt in range(3):
+			try:
+				siril.cmd(f"seqplatesolve {light_seq} -nocache -disto=ps_distortion {focal}")
+				break
+			except Exception as e:
+				print(f"platesolving attempt {attempt+1} failed: {e}")
+				if attempt == 2:
+					raise
+	finally:
+		if uncompressed_seq:
+			siril.cmd("setcompress 1 -type=gzip2 0")
 
 def register(process_dir):
 	siril.cmd(f"cd {process_dir}")
@@ -575,7 +586,7 @@ def main_logic(argv):
 		siril.cmd("cd", workdir)
 		process_dir = os.path.join(workdir, 'process')
 		siril.cmd("set16bits")
-		siril.cmd("setcompress 1 -type=rice")
+		siril.cmd("setcompress 1 -type=gzip2 0")
 		siril.cmd("setext", "fit")
 
 		if args.multi_session:
